@@ -30,3 +30,8 @@ sql/
 *.bak
 *.sql
 *.part
+
+# Configuracao local e credenciais (nunca versionar)
+config/*.ini
+!config/settings.example.ini
+content/credentials.json

@@ -87,7 +87,7 @@ def suggested_target(database: str) -> str:
 
 def target_problem(target: str) -> Optional[str]:
     """Motivo para recusar o nome do banco de destino, ou None."""
-    if not _VALID_NAME.match(target):
+    if not _VALID_NAME.fullmatch(target):
         return "Use só letras, números, _, - e $ no nome do banco (até 64 caracteres)."
     if target.lower() in SYSTEM_DATABASES:
         return "Este é um banco do sistema e não pode ser usado como destino."
@@ -195,12 +195,12 @@ def _restore_mysql(request: RestoreRequest, settings: AppSettings, creds: MySQLC
         safety_copy = _safety_copy_mysql(settings, creds, request.target, version)
         main_log.info(f"Cópia de segurança de '{request.target}' gravada em '{safety_copy}'.")
         _mysql_statement(creds, f"DROP DATABASE {quoted}")
-    _mysql_statement(creds, f"CREATE DATABASE {quoted}")
     try:
+        _mysql_statement(creds, f"CREATE DATABASE {quoted}")
         _import_dump(client, creds, request.target, request.path)
-    except RestoreError as exc:
+    except Exception as exc:
         if safety_copy:
-            raise RestoreError(f"A restauração falhou e o banco '{request.target}' ficou incompleto. "
+            raise RestoreError(f"A restauração falhou e o banco '{request.target}' ficou incompleto ou foi removido. "
                                f"O conteúdo anterior está em '{safety_copy}'. Erro: {exc}")
         try:
             _mysql_statement(creds, f"DROP DATABASE {quoted}")  # só apaga o que foi criado acima
@@ -269,10 +269,11 @@ def _restore_sqlserver(request: RestoreRequest, settings: AppSettings, creds: SQ
             safety_copy = sqlserver_backup_path(settings, file_name)
             backup_and_verify(cursor, request.target, safety_copy)
             main_log.info(f"Cópia de segurança de '{request.target}' gravada em '{safety_copy}'.")
-            execute_all(cursor, f"ALTER DATABASE {target} SET SINGLE_USER WITH ROLLBACK IMMEDIATE")
 
         options = ", ".join(moves + (["REPLACE"] if request.replace else []))
         try:
+            if request.replace:
+                execute_all(cursor, f"ALTER DATABASE {target} SET SINGLE_USER WITH ROLLBACK IMMEDIATE")
             execute_all(cursor, f"RESTORE DATABASE {target} FROM DISK = {disk} WITH {options}")
         except Exception as exc:
             _undo_failed_restore(cursor, request, target)

@@ -138,14 +138,16 @@ DBKeeper/
 │   ├── icons.py            # Phosphor icons (QtAwesome) and the dark theme / stylesheet
 │   ├── ui.py               # Login, Registration, and Main Window screens
 │   └── app.py              # System tray controller and single-instance IPC
-├── config/
-│   ├── settings.ini
-│   └── dbcredentials.ini
-├── content/
-│   └── credentials.json
+├── config/                 # settings.ini and dbcredentials.ini are created at run time (not versioned);
+│   └── settings.example.ini #   see this example for the format
+├── content/                # credentials.json, fernet.key, locks and history (created at run time, not versioned)
+├── docs/
+│   └── envio-online.md     # Plan (not implemented) for optional SFTP upload of backups
 ├── images/
 └── logs/
 ```
+
+> `config/*.ini`, `content/credentials.json` and `logs/` hold your own data and stay out of git. / Os arquivos de configuração, usuários e logs são só seus e ficam fora do git.
 
 ---
 

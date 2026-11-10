@@ -229,6 +229,14 @@ def _write_mysql_defaults_file(creds: MySQLCredentials) -> Path:
     return Path(temp_path)
 
 
+def mysql_charset(server_version: str) -> str:
+    """utf8mb4 a partir do MySQL 5.5.3 (utf8 corta caracteres de 4 bytes, como emojis); utf8 antes disso."""
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", server_version or "")
+    if match and tuple(int(part) for part in match.groups()) >= (5, 5, 3):
+        return "utf8mb4"
+    return "utf8"
+
+
 def _run_mysqldump_cmd(
     mysqldump: str,
     defaults_file: Path,
@@ -236,6 +244,7 @@ def _run_mysqldump_cmd(
     database: str,
     partial: Path,
     extra_flags: List[str],
+    charset: str = "utf8",
 ) -> subprocess.CompletedProcess:
     # IMPORTANTE: --defaults-extra-file DEVE ser o primeiro argumento do mysqldump
     command = [
@@ -244,7 +253,7 @@ def _run_mysqldump_cmd(
         f"--host={creds.host}",
         f"--port={creds.port}",
         f"--user={creds.user}",
-        "--default-character-set=utf8",
+        f"--default-character-set={charset}",
         *extra_flags,
         f"--result-file={partial}",
         database,
@@ -288,31 +297,37 @@ def _dump_mysql(
         # Flags compatíveis do MySQL 5.1 ao 8.x:
         # --routines: inclui procedures e functions (disponível desde o MySQL 5.1.2)
         # --triggers: ativo por padrão, mas explícito para consistência
-        base_flags = ["--routines", "--triggers"]
+        # --single-transaction: cópia consistente de tabelas InnoDB sem travar o banco
+        flags = ["--routines", "--triggers", "--single-transaction"]
+        charset = mysql_charset(server_version)
+        without_routines = False
 
-        process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, base_flags)
+        process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset)
         stderr = (process.stderr or "").strip()
+
+        # Um mysqldump antigo (ex.: 5.1) não conhece utf8mb4: repete com utf8.
+        if process.returncode != 0 and charset != "utf8" and "character set" in stderr.lower():
+            main_log.info(f"MySQL: repetindo backup de '{database}' com charset utf8 (o mysqldump não aceita {charset}).")
+            charset = "utf8"
+            process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset)
+            stderr = (process.stderr or "").strip()
 
         # Caso um mysqldump 8.0+ esteja sendo usado contra um servidor MySQL 5.1/5.5/5.7,
         # ele pode falhar reclamando de COLUMN_STATISTICS (1109). Reexecuta desativando a flag.
         if process.returncode != 0 and "column_statistics" in stderr.lower():
-            process = _run_mysqldump_cmd(
-                mysqldump,
-                defaults_file,
-                creds,
-                database,
-                partial,
-                [*base_flags, "--column-statistics=0"],
-            )
+            flags.append("--column-statistics=0")
+            process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset)
             stderr = (process.stderr or "").strip()
 
         # Caso o usuário não tenha permissão de leitura em mysql.proc no MySQL 5.1 para --routines,
         # faz fallback sem --routines para não perder o backup das tabelas.
-        if process.returncode != 0 and ("mysql.proc" in stderr.lower() or "routines" in stderr.lower()):
+        if process.returncode != 0 and "mysql.proc" in stderr.lower():
             main_log.info(
                 f"MySQL: repetindo backup de '{database}' sem '--routines' (permissão/compatibilidade)."
             )
-            process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, [])
+            flags.remove("--routines")
+            without_routines = True
+            process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset)
             stderr = (process.stderr or "").strip()
 
         if process.returncode != 0:
@@ -327,11 +342,12 @@ def _dump_mysql(
         if stderr:
             main_log.info(f"MySQL: avisos do mysqldump para '{database}': {stderr}")
         ver_info = f" (servidor {server_version})" if server_version else ""
+        note = " ATENÇÃO: sem procedures e functions (o usuário não tem acesso a elas)." if without_routines else ""
         return BackupResult(
             "MySQL",
             database,
             True,
-            f"MySQL{ver_info}: backup de {database} realizado e verificado em '{destination}'!",
+            f"MySQL{ver_info}: backup de {database} realizado e verificado em '{destination}'!{note}",
             str(destination),
             verified=True,
         )
@@ -363,8 +379,16 @@ SAFETY_SUFFIX = "_antes_da_restauracao"  # cópia feita antes de substituir um b
 _STAMP_PATTERN = r"(\d{4}-\d{2}-\d{2}_\d{4})"
 
 
+_INVALID_FILE_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def safe_file_part(database: str) -> str:
+    """Nome do banco como pode aparecer num arquivo (o SQL Server aceita barras e dois-pontos nos nomes)."""
+    return _INVALID_FILE_CHARS.sub("_", database)
+
+
 def backup_file_name(database: str, stamp: str, extension: str) -> str:
-    return f"{database}_{stamp}{extension}"
+    return f"{safe_file_part(database)}_{stamp}{extension}"
 
 
 def list_backups(folder: Path, extension: str) -> Dict[str, List[Tuple[datetime, Path]]]:
@@ -421,7 +445,7 @@ def apply_retention(folder: Path, database: str, extension: str, keep_days: int,
     mais recente do banco (mesmo que seja antigo). Retorna quantos foram apagados.
     """
     backups = sorted(item for name, items in list_backups(folder, extension).items()
-                     if name.lower() == database.lower() for item in items)
+                     if name.lower() == safe_file_part(database).lower() for item in items)
     removed = 0
     for path in expired_backups(backups, keep_days, now):
         try:
@@ -650,8 +674,10 @@ def backup_and_verify(cursor, database: str, destination: str) -> None:
     # WITH INIT, FORMAT sobrescreve o arquivo (caso dois backups caiam no mesmo
     # minuto) em vez de acrescentar um novo backup ao mesmo .bak.
     disk = quote_literal(destination)
-    execute_all(cursor, f"BACKUP DATABASE {quote_identifier(database)} TO DISK = {disk} WITH INIT, FORMAT")
-    execute_all(cursor, f"RESTORE VERIFYONLY FROM DISK = {disk}")
+    # WITH CHECKSUM (SQL Server 2005+) detecta páginas corrompidas já na hora do backup
+    execute_all(cursor, f"BACKUP DATABASE {quote_identifier(database)} TO DISK = {disk} "
+                        "WITH INIT, FORMAT, CHECKSUM")
+    execute_all(cursor, f"RESTORE VERIFYONLY FROM DISK = {disk} WITH CHECKSUM")
 
 
 def list_sqlserver_databases(cursor) -> List[str]:
@@ -684,6 +710,12 @@ def _backup_one_sqlserver(cursor, settings: AppSettings, database: str, stamp: s
     try:
         backup_and_verify(cursor, database, destination)
     except Exception as exc:
+        # Um .bak incompleto com nome válido apareceria como restaurável: remove, se esta máquina o enxerga
+        try:
+            if Path(destination).is_file():
+                Path(destination).unlink()
+        except OSError as unlink_error:
+            error_log.error(f"Não foi possível apagar o backup incompleto '{destination}': {unlink_error}")
         return BackupResult("SQL Server", database, False,
                             f"Falha no backup da base de dados {database} do SQL. Erro: {exc}")
     # A retenção só roda se esta máquina enxerga o arquivo recém-gravado: é a
@@ -752,44 +784,55 @@ def run_backup(origin: str = "manual", on_progress: Optional[ProgressCallback] =
     report = BackupReport(origin=origin)
     main_log.info(f"Backup iniciado ({origin}).")
     try:
-        settings = load_settings()
-        if not (settings.use_mysql or settings.use_sql_server):
-            report.error = "Nenhum banco selecionado para backup (aba Agendamento)."
-        else:
-            box = SecretBox(load_key(create=False))
-            creds = load_credentials(box)
-            stamp = report.started.strftime(STAMP_FORMAT)
-            # Cada servidor só sabe quantos bancos tem ao conectar: enquanto o MySQL
-            # roda, o SQL Server conta como uma etapa.
-            sql_steps = 1 if settings.use_sql_server else 0
+        try:
+            settings = load_settings()
+            if not (settings.use_mysql or settings.use_sql_server):
+                report.error = "Nenhum banco selecionado para backup (aba Agendamento)."
+            else:
+                box = SecretBox(load_key(create=False))
+                creds = load_credentials(box)
+                stamp = report.started.strftime(STAMP_FORMAT)
+                # Cada servidor só sabe quantos bancos tem ao conectar: enquanto o MySQL
+                # roda, o SQL Server conta como uma etapa.
+                sql_steps = 1 if settings.use_sql_server else 0
 
-            def mysql_progress(label: str, done: int, total: int) -> None:
-                if on_progress is not None:
-                    on_progress(label, done, total + sql_steps)
-
-            if settings.use_mysql:
-                report.results += backup_mysql(settings, creds.mysql, stamp, mysql_progress)
-            if settings.use_sql_server:
-                before = len(report.results)
-
-                def sql_progress(label: str, done: int, total: int) -> None:
+                def mysql_progress(label: str, done: int, total: int) -> None:
                     if on_progress is not None:
-                        on_progress(label, before + done, before + total)
+                        on_progress(label, done, total + sql_steps)
 
-                if on_progress is not None:
-                    on_progress("SQL Server: conectando", before, before + 1)
-                report.results += backup_sqlserver(settings, creds.sqlserver, stamp, sql_progress)
-    except Exception as exc:
-        report.error = f"Erro inesperado no backup: {exc}"
-        exception_log.exception(report.error)  # traceback completo; a mensagem vai ao error.log abaixo
+                # Uma falha inesperada em um servidor não pode impedir o backup do outro
+                if settings.use_mysql:
+                    try:
+                        report.results += backup_mysql(settings, creds.mysql, stamp, mysql_progress)
+                    except Exception as exc:
+                        exception_log.exception("Erro inesperado no backup do MySQL")
+                        report.results.append(BackupResult("MySQL", "-", False, f"MySQL: erro inesperado: {exc}"))
+                if settings.use_sql_server:
+                    before = len(report.results)
+
+                    def sql_progress(label: str, done: int, total: int) -> None:
+                        if on_progress is not None:
+                            on_progress(label, before + done, before + total)
+
+                    try:
+                        if on_progress is not None:
+                            on_progress("SQL Server: conectando", before, before + 1)
+                        report.results += backup_sqlserver(settings, creds.sqlserver, stamp, sql_progress)
+                    except Exception as exc:
+                        exception_log.exception("Erro inesperado no backup do SQL Server")
+                        report.results.append(
+                            BackupResult("SQL Server", "-", False, f"SQL Server: erro inesperado: {exc}"))
+        except Exception as exc:
+            report.error = f"Erro inesperado no backup: {exc}"
+            exception_log.exception(report.error)  # traceback completo; a mensagem vai ao error.log abaixo
+
+        for result in report.results:
+            (main_log.info if result.success else error_log.error)(result.message)
+        if report.error:
+            error_log.error(report.error)
+        report.finished = datetime.now()
+        main_log.info(f"Backup finalizado ({origin}): {report.summary()}")
+        history.record(report)  # ainda com o lock: dois processos não gravam o histórico ao mesmo tempo
     finally:
         lock.release()
-
-    for result in report.results:
-        (main_log.info if result.success else error_log.error)(result.message)
-    if report.error:
-        error_log.error(report.error)
-    report.finished = datetime.now()
-    main_log.info(f"Backup finalizado ({origin}): {report.summary()}")
-    history.record(report)
     return report

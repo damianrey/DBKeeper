@@ -1,5 +1,6 @@
 """Telas da aplicação: login, registro de usuário e janela principal."""
 
+import configparser
 import os
 import re
 from dataclasses import asdict
@@ -216,6 +217,10 @@ def probe_sqlserver(creds: SQLServerCredentials) -> str:
         conn.close()
 
 
+# Erros esperados ao gravar configurações (disco, valores inválidos, arquivo .ini incorreto)
+SAVE_ERRORS = (OSError, ValueError, configparser.Error)
+
+
 class _BackgroundCallSignals(QObject):
     finished = pyqtSignal(str, object)  # resultado, exceção (ou None)
 
@@ -245,14 +250,18 @@ def start_connection_test(tests: list, button: QPushButton, status: StatusLine, 
     task = BackgroundCall(probe, creds)
 
     def finished(version: str, error) -> None:
-        tests.remove(task)  # a lista mantém a tarefa viva até o fim
-        button.setText(label)
-        button.setEnabled(True)
-        if error is not None:
-            status.show_message(history.LEVEL_ERROR, connection_error_text(engine, error), str(error))
-        else:
-            details = f" Versão do servidor: {version}" if version else ""
-            status.show_message(history.LEVEL_OK, f"Conexão bem-sucedida.{details}")
+        if task in tests:
+            tests.remove(task)  # a lista mantém a tarefa viva até o fim
+        try:
+            button.setText(label)
+            button.setEnabled(True)
+            if error is not None:
+                status.show_message(history.LEVEL_ERROR, connection_error_text(engine, error), str(error))
+            else:
+                details = f" Versão do servidor: {version}" if version else ""
+                status.show_message(history.LEVEL_OK, f"Conexão bem-sucedida.{details}")
+        except RuntimeError:  # a janela foi destruída enquanto o teste rodava
+            pass
 
     task.signals.finished.connect(finished)
     tests.append(task)
@@ -700,9 +709,11 @@ class MainWindow(QMainWindow):
             self.hide()
 
     def _reload_saved(self) -> None:
-        self.load_connections()
-        self.load_schedule()
-        self.load_system()
+        for loader in (self.load_connections, self.load_schedule, self.load_system):
+            try:
+                loader()
+            except Exception as exc:  # exceção solta em um slot do Qt encerra o programa
+                error_log.error(f"Erro ao carregar as configurações ({loader.__name__}): {exc}")
         for name, _widget, state, _save in self._sections():
             self._saved_states[name] = state()
 
@@ -1057,7 +1068,7 @@ class MainWindow(QMainWindow):
             settings.mysqldump_path = dump_path
             settings.sqlserver_backup_dir = self.sqlserver_backup_dir.text().strip()
             save_settings(settings)
-        except OSError as exc:
+        except SAVE_ERRORS as exc:
             error_log.error(f"Erro ao salvar as configurações de conexão: {exc}")
             QMessageBox.critical(self, "Erro", f"Não foi possível salvar as configurações:\n{exc}")
             return False
@@ -1213,7 +1224,7 @@ class MainWindow(QMainWindow):
         settings.use_sql_server = self.checkbox_sql_server.isChecked()
         try:
             save_settings(settings)
-        except OSError as exc:
+        except SAVE_ERRORS as exc:
             error_log.error(f"Erro ao salvar settings.ini: {exc}")
             QMessageBox.critical(self, "Erro", f"Não foi possível salvar a agenda:\n{exc}")
             return False
@@ -1235,6 +1246,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Backup", "Já existe um backup em andamento.")
 
     def refresh_status(self) -> None:
+        try:
+            self._refresh_status()
+        except Exception as exc:  # chamada por timer e sinais: não pode derrubar o programa
+            error_log.error(f"Erro ao atualizar a tela Início: {exc}")
+
+    def _refresh_status(self) -> None:
         entries = history.load()
         running = self.scheduler.is_running
         next_run = self.scheduler.next_run()
@@ -1376,7 +1393,7 @@ class MainWindow(QMainWindow):
         settings.notify_success = self.notify_success_checkbox.isChecked()
         try:
             save_settings(settings)
-        except OSError as exc:
+        except SAVE_ERRORS as exc:
             error_log.error(f"Erro ao salvar settings.ini: {exc}")
             QMessageBox.critical(self, "Erro", f"Não foi possível salvar as notificações:\n{exc}")
             self.load_system()
@@ -1394,7 +1411,7 @@ class MainWindow(QMainWindow):
         settings.backup_dir = path
         try:
             save_settings(settings)
-        except OSError as exc:
+        except SAVE_ERRORS as exc:
             QMessageBox.critical(self, "Erro", f"Não foi possível salvar:\n{exc}")
             return False
         main_log.info(f"Pasta de backups alterada para '{settings.backup_root}'.")
@@ -1868,7 +1885,7 @@ class SetupWizard(QDialog):
         try:
             save_credentials(creds, box)
             save_settings(settings)
-        except OSError as exc:
+        except SAVE_ERRORS as exc:
             error_log.error(f"Erro ao salvar a configuração guiada: {exc}")
             self.status.show_message(history.LEVEL_ERROR, f"Não foi possível salvar as configurações: {exc}")
             return
@@ -1883,7 +1900,7 @@ class SetupWizard(QDialog):
         settings.setup_done = True  # não insiste a cada login; a aba Sistema reabre o assistente
         try:
             save_settings(settings)
-        except OSError as exc:
+        except SAVE_ERRORS as exc:
             error_log.error(f"Erro ao salvar settings.ini: {exc}")
         self.reject()
 

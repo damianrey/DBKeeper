@@ -81,14 +81,20 @@ def record(report) -> None:
         with open(HISTORY_FILE, "a", encoding="utf-8") as file:
             file.write(json.dumps(entry, ensure_ascii=False) + "\n")
         _trim()
-    except OSError as exc:
+    except Exception as exc:  # um erro aqui nunca pode invalidar um backup já concluído
         error_log.error(f"Não foi possível gravar o histórico de backups: {exc}")
 
 
 def _trim() -> None:
-    lines = HISTORY_FILE.read_text(encoding="utf-8").splitlines()
+    lines = HISTORY_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
     if len(lines) > MAX_ENTRIES * 3 // 2:  # sobra de folga para não regravar a cada backup
         atomic_write_text(HISTORY_FILE, "\n".join(lines[-MAX_ENTRIES:]) + "\n")
+
+
+def _parse_database(item: dict) -> DatabaseEntry:
+    """Ignora campos desconhecidos (gravados por versões mais novas) em vez de descartar a entrada."""
+    known = {name: item[name] for name in DatabaseEntry.__dataclass_fields__ if name in item}
+    return DatabaseEntry(**known)
 
 
 def _parse(line: str) -> HistoryEntry:
@@ -99,7 +105,7 @@ def _parse(line: str) -> HistoryEntry:
         origin=data["origin"],
         success=data["success"],
         summary=data["summary"],
-        databases=[DatabaseEntry(**item) for item in data.get("databases", [])],
+        databases=[_parse_database(item) for item in data.get("databases", [])],
     )
 
 

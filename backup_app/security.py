@@ -1,10 +1,10 @@
-﻿"""Criptografia e senhas.
+"""Criptografia e senhas.
 
-* A chave Fernet (usada para cifrar as credenciais dos bancos) Ã© gerada
-  automaticamente na primeira execuÃ§Ã£o e gravada protegida pelo DPAPI do
-  Windows (sÃ³ o mesmo usuÃ¡rio do Windows, na mesma mÃ¡quina, consegue lÃª-la).
+* A chave Fernet (usada para cifrar as credenciais dos bancos) é gerada
+  automaticamente na primeira execução e gravada protegida pelo DPAPI do
+  Windows (só o mesmo usuário do Windows, na mesma máquina, consegue lê-la).
   Arquivos de chave antigos em texto puro continuam funcionando.
-* Senhas de login NÃƒO sÃ£o mais cifradas de forma reversÃ­vel: usam hash
+* Senhas de login NÃO são mais cifradas de forma reversível: usam hash
   PBKDF2-SHA256 com salt.
 """
 
@@ -28,7 +28,7 @@ class CryptoKeyError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# DPAPI (Windows) via ctypes, sem dependÃªncia do pywin32
+# DPAPI (Windows) via ctypes, sem dependência do pywin32
 # ---------------------------------------------------------------------------
 def dpapi_available() -> bool:
     return os.name == "nt"
@@ -78,7 +78,7 @@ def dpapi_unprotect(data: bytes) -> bytes:
 # Chave Fernet
 # ---------------------------------------------------------------------------
 def encode_key_file(key: bytes, use_dpapi: bool = True) -> bytes:
-    """ConteÃºdo do arquivo de chave (protegido por DPAPI quando disponÃ­vel)."""
+    """Conteúdo do arquivo de chave (protegido por DPAPI quando disponível)."""
     if use_dpapi and dpapi_available():
         return _DPAPI_PREFIX + base64.b64encode(dpapi_protect(key))
     return key
@@ -91,25 +91,25 @@ def decode_key_file(raw: bytes) -> bytes:
             key = dpapi_unprotect(base64.b64decode(raw[len(_DPAPI_PREFIX):]))
         except (OSError, binascii.Error) as exc:
             raise CryptoKeyError(
-                "NÃ£o foi possÃ­vel desproteger a chave (DPAPI). Ela sÃ³ pode ser lida pelo mesmo "
-                f"usuÃ¡rio do Windows que a criou. Detalhe: {exc}"
+                "Não foi possível desproteger a chave (DPAPI). Ela só pode ser lida pelo mesmo "
+                f"usuário do Windows que a criou. Detalhe: {exc}"
             ) from exc
     else:
         key = raw  # formato antigo: chave em texto puro
     try:
         Fernet(key)
     except (ValueError, TypeError) as exc:
-        raise CryptoKeyError(f"O arquivo de chave '{KEY_FILE}' Ã© invÃ¡lido.") from exc
+        raise CryptoKeyError(f"O arquivo de chave '{KEY_FILE}' é inválido.") from exc
     return key
 
 
 def load_key(create: bool = True, path: Path = KEY_FILE) -> bytes:
-    """LÃª a chave Fernet. Se nÃ£o existir e create=True, gera uma nova."""
+    """Lê a chave Fernet. Se não existir e create=True, gera uma nova."""
     try:
         return decode_key_file(path.read_bytes())
     except FileNotFoundError:
         if not create:
-            raise CryptoKeyError(f"Arquivo de chave nÃ£o encontrado: '{path}'.")
+            raise CryptoKeyError(f"Arquivo de chave não encontrado: '{path}'.")
     except OSError as exc:
         raise CryptoKeyError(f"Erro ao ler o arquivo de chave '{path}': {exc}") from exc
 
@@ -145,8 +145,8 @@ class SecretBox:
             return None
 
     def decrypt_or_plain(self, value: str) -> str:
-        """Decifra o valor; se ele nÃ£o estiver cifrado (arquivos antigos, como a
-        porta ou o banco do SQL Server), devolve como estÃ¡."""
+        """Decifra o valor; se ele não estiver cifrado (arquivos antigos, como a
+        porta ou o banco do SQL Server), devolve como está."""
         decrypted = self.try_decrypt(value)
         return value if decrypted is None else decrypted
 

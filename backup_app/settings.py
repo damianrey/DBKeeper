@@ -71,7 +71,7 @@ def _read_config(path: Path) -> configparser.ConfigParser:
     config = configparser.ConfigParser(interpolation=None)
     try:
         config.read(path, encoding="utf-8")
-    except configparser.Error as exc:
+    except (configparser.Error, UnicodeDecodeError) as exc:
         error_log.error(f"O arquivo de configurações '{path.name}' está incorreto: {exc}")
     return config
 
@@ -261,9 +261,9 @@ def load_settings() -> AppSettings:
     config = _read_config(SETTINGS_FILE)
     settings = AppSettings()
 
-    if config.has_section("Schedule"):
-        rule_sections = sorted((s for s in config.sections() if s[:4] == "Rule" and s[4:].isdigit()),
-                               key=lambda s: int(s[4:]))
+    rule_sections = sorted((s for s in config.sections() if s[:4] == "Rule" and s[4:].isdigit()),
+                           key=lambda s: int(s[4:]))
+    if config.has_section("Schedule") or rule_sections:
         settings.rules = [rule for rule in (_load_rule(config, s) for s in rule_sections) if rule]
         try:
             retention = config.getint("Schedule", "retention_days", fallback=DEFAULT_RETENTION_DAYS)
