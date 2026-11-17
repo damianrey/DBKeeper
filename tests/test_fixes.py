@@ -52,7 +52,7 @@ class DumpFallbackTests(unittest.TestCase):
         calls = []
         creds = SimpleNamespace(host="h", port=3306, user="u", password="p")
 
-        def fake_run(mysqldump, defaults_file, creds_, database, partial, flags, charset="utf8"):
+        def fake_run(mysqldump, defaults_file, creds_, database, partial, flags, charset="utf8", on_size=None):
             calls.append((list(flags), charset))
             returncode, stderr = outcomes[len(calls) - 1]
             if returncode == 0:

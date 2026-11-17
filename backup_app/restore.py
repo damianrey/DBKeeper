@@ -14,16 +14,19 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from .backup import (
-    BackupAlreadyRunning, MYSQL_FOLDER, SAFETY_SUFFIX, STAMP_FORMAT, _NO_WINDOW, _dump_mysql,
+    BackupAlreadyRunning, FractionCallback, MYSQL_FOLDER, SAFETY_SUFFIX, STAMP_FORMAT, _NO_WINDOW, _dump_mysql,
     _write_mysql_defaults_file, backup_and_verify, backup_file_name, backup_locations, connect_mysql,
     connect_sqlserver, dump_is_complete, execute_all, find_mysqldump, get_mysql_databases_and_version,
-    list_backups, quote_identifier, quote_literal, sqlserver_backup_path,
+    list_backups, mysql_database_sizes, quote_identifier, quote_literal, sqlserver_backup_path, sub_range,
+    throttled,
 )
 from .locks import InterProcessLock
 from .log_config import error_log, exception_log, main_log
@@ -35,6 +38,10 @@ ENGINE_MYSQL = "MySQL"
 ENGINE_SQLSERVER = "SQL Server"
 
 MYSQL_RESTORE_TIMEOUT = 4 * 60 * 60
+_IMPORT_CHUNK = 1024 * 1024
+
+# Progresso da restauração: (etapa atual, fração da operação inteira de 0 a 1)
+RestoreProgress = Callable[[str, float], None]
 SYSTEM_DATABASES = {
     "information_schema", "performance_schema", "mysql", "sys", "master", "model", "msdb", "tempdb",
 }
@@ -137,33 +144,64 @@ def _mysql_statement(creds: MySQLCredentials, statement: str) -> None:
         connection.close()
 
 
-def _import_dump(client: str, creds: MySQLCredentials, target: str, path: str) -> None:
+def _import_dump(client: str, creds: MySQLCredentials, target: str, path: str,
+                 on_fraction: Optional[FractionCallback] = None) -> None:
+    total = max(os.path.getsize(path), 1)
     defaults_file = _write_mysql_defaults_file(creds)
+    timed_out = threading.Event()
     try:
-        with open(path, "rb") as dump:
+        with open(path, "rb") as dump, tempfile.TemporaryFile() as errors:
             # IMPORTANTE: --defaults-extra-file DEVE ser o primeiro argumento
-            process = subprocess.run(
+            process = subprocess.Popen(
                 [client, f"--defaults-extra-file={defaults_file}", "--default-character-set=utf8",
                  f"--database={target}"],
-                stdin=dump,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=MYSQL_RESTORE_TIMEOUT,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=errors,
                 creationflags=_NO_WINDOW,
             )
-    except subprocess.TimeoutExpired:
-        raise RestoreError("tempo limite excedido")
+
+            def expire() -> None:
+                timed_out.set()
+                process.kill()
+
+            # O cronômetro também cobre uma escrita travada no pipe (cliente parado)
+            watchdog = threading.Timer(MYSQL_RESTORE_TIMEOUT, expire)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                sent = 0
+                try:
+                    for chunk in iter(lambda: dump.read(_IMPORT_CHUNK), b""):
+                        process.stdin.write(chunk)
+                        sent += len(chunk)
+                        if on_fraction is not None:
+                            on_fraction(sent / total)
+                    process.stdin.close()
+                except OSError:
+                    pass  # o cliente terminou antes (erro no SQL): o motivo está no stderr
+                returncode = process.wait()
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
+            finally:
+                watchdog.cancel()
+            errors.seek(0)
+            stderr = errors.read().decode("utf-8", errors="replace").strip()
     finally:
         try:
             os.unlink(defaults_file)
         except OSError:
             pass
-    if process.returncode != 0:
-        raise RestoreError((process.stderr or "").strip() or f"mysql retornou o código {process.returncode}")
+    if timed_out.is_set():
+        raise RestoreError("tempo limite excedido")
+    if returncode != 0:
+        raise RestoreError(stderr or f"mysql retornou o código {returncode}")
 
 
-def _safety_copy_mysql(settings: AppSettings, creds: MySQLCredentials, target: str, version: str) -> str:
+def _safety_copy_mysql(settings: AppSettings, creds: MySQLCredentials, target: str, version: str,
+                       on_fraction: Optional[FractionCallback] = None) -> str:
     mysqldump = find_mysqldump(settings.mysqldump_path.strip())
     if not mysqldump:
         raise RestoreError("mysqldump.exe não encontrado: sem ele não há como copiar o banco atual.")
@@ -171,13 +209,24 @@ def _safety_copy_mysql(settings: AppSettings, creds: MySQLCredentials, target: s
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime(STAMP_FORMAT)
     destination = folder / backup_file_name(target + SAFETY_SUFFIX, stamp, ".sql")
-    result = _dump_mysql(mysqldump, creds, target, destination, version)
+    estimate = mysql_database_sizes(creds).get(target) if on_fraction is not None else None
+    result = _dump_mysql(mysqldump, creds, target, destination, version, estimate, on_fraction)
     if not result.success:
         raise RestoreError(f"Restauração cancelada: não foi possível copiar o banco atual. {result.message}")
     return str(destination)
 
 
-def _restore_mysql(request: RestoreRequest, settings: AppSettings, creds: MySQLCredentials) -> str:
+def _stage(on_progress: Optional[RestoreProgress], label: str, start: float,
+           span: float) -> Optional[FractionCallback]:
+    """Anuncia a etapa e devolve o callback da fração dela, convertida para a operação inteira."""
+    if on_progress is None:
+        return None
+    on_progress(label, start)
+    return throttled(sub_range(lambda fraction: on_progress(label, fraction), start, span))
+
+
+def _restore_mysql(request: RestoreRequest, settings: AppSettings, creds: MySQLCredentials,
+                   on_progress: Optional[RestoreProgress] = None) -> str:
     check_sql_dump(Path(request.path))
     client = find_mysql_client(settings)
     if not client:
@@ -192,12 +241,15 @@ def _restore_mysql(request: RestoreRequest, settings: AppSettings, creds: MySQLC
     quoted = _quote_mysql(request.target)
     safety_copy = None
     if request.replace:
-        safety_copy = _safety_copy_mysql(settings, creds, request.target, version)
+        safety_copy = _safety_copy_mysql(settings, creds, request.target, version,
+                                         _stage(on_progress, "Cópia de segurança", 0.0, 0.4))
         main_log.info(f"Cópia de segurança de '{request.target}' gravada em '{safety_copy}'.")
         _mysql_statement(creds, f"DROP DATABASE {quoted}")
     try:
         _mysql_statement(creds, f"CREATE DATABASE {quoted}")
-        _import_dump(client, creds, request.target, request.path)
+        start = 0.4 if request.replace else 0.0
+        _import_dump(client, creds, request.target, request.path,
+                     _stage(on_progress, "Restaurando", start, 1.0 - start))
     except Exception as exc:
         if safety_copy:
             raise RestoreError(f"A restauração falhou e o banco '{request.target}' ficou incompleto ou foi removido. "
@@ -247,7 +299,8 @@ def _file_moves(cursor, disk: str, target: str) -> List[str]:
     return moves
 
 
-def _restore_sqlserver(request: RestoreRequest, settings: AppSettings, creds: SQLServerCredentials) -> str:
+def _restore_sqlserver(request: RestoreRequest, settings: AppSettings, creds: SQLServerCredentials,
+                       on_progress: Optional[RestoreProgress] = None) -> str:
     target = quote_identifier(request.target)
     disk = quote_literal(request.path)
     # A sessão não pode estar no banco que será substituído, por isso nunca abre no banco configurado
@@ -260,21 +313,25 @@ def _restore_sqlserver(request: RestoreRequest, settings: AppSettings, creds: SQ
             raise RestoreError(f"O banco '{request.target}' já existe." if exists
                                else f"O banco '{request.target}' não existe.")
 
-        execute_all(cursor, f"RESTORE VERIFYONLY FROM DISK = {disk}")
+        execute_all(cursor, f"RESTORE VERIFYONLY FROM DISK = {disk} WITH STATS = 5",
+                    _stage(on_progress, "Conferindo o arquivo", 0.0, 0.1))
         moves = _file_moves(cursor, disk, request.target)
         safety_copy = None
         if request.replace:
             stamp = datetime.now().strftime(STAMP_FORMAT)
             file_name = backup_file_name(request.target + SAFETY_SUFFIX, stamp, ".bak")
             safety_copy = sqlserver_backup_path(settings, file_name)
-            backup_and_verify(cursor, request.target, safety_copy)
+            backup_and_verify(cursor, request.target, safety_copy,
+                              _stage(on_progress, "Cópia de segurança", 0.1, 0.4))
             main_log.info(f"Cópia de segurança de '{request.target}' gravada em '{safety_copy}'.")
 
-        options = ", ".join(moves + (["REPLACE"] if request.replace else []))
+        options = ", ".join(moves + (["REPLACE"] if request.replace else []) + ["STATS = 5"])
+        start = 0.5 if request.replace else 0.1
         try:
             if request.replace:
                 execute_all(cursor, f"ALTER DATABASE {target} SET SINGLE_USER WITH ROLLBACK IMMEDIATE")
-            execute_all(cursor, f"RESTORE DATABASE {target} FROM DISK = {disk} WITH {options}")
+            execute_all(cursor, f"RESTORE DATABASE {target} FROM DISK = {disk} WITH {options}",
+                        _stage(on_progress, "Restaurando", start, 1.0 - start))
         except Exception as exc:
             _undo_failed_restore(cursor, request, target)
             if safety_copy:
@@ -307,7 +364,7 @@ def _success_text(request: RestoreRequest, safety_copy: Optional[str]) -> str:
     return text
 
 
-def restore_backup(request: RestoreRequest) -> str:
+def restore_backup(request: RestoreRequest, on_progress: Optional[RestoreProgress] = None) -> str:
     """Restaura o backup e devolve a mensagem de sucesso.
 
     Lança BackupAlreadyRunning durante um backup (a mesma trava impede que um
@@ -326,9 +383,9 @@ def restore_backup(request: RestoreRequest) -> str:
         settings = load_settings()
         creds = load_credentials(SecretBox(load_key(create=False)))
         if request.engine == ENGINE_MYSQL:
-            message = _restore_mysql(request, settings, creds.mysql)
+            message = _restore_mysql(request, settings, creds.mysql, on_progress)
         else:
-            message = _restore_sqlserver(request, settings, creds.sqlserver)
+            message = _restore_sqlserver(request, settings, creds.sqlserver, on_progress)
     except RestoreError as exc:
         error_log.error(f"Restauração de '{request.path}': {exc}")
         raise

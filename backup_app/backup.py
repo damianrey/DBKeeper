@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path, PureWindowsPath
@@ -50,8 +51,36 @@ DUMP_END_MARKER = b"-- Dump completed"  # o mysqldump só escreve esta linha ao 
 # Evita que uma janela de console pisque a cada mysqldump em um app sem console
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-# Avisado ao começar cada banco: (nome para exibir, bancos já concluídos, total de bancos)
-ProgressCallback = Callable[[str, int, int], None]
+# Progresso: (nome para exibir, bancos já concluídos, total de bancos, fração do banco atual).
+# A fração vai de 0 a 1, ou é UNKNOWN quando não há como medir.
+ProgressCallback = Callable[[str, int, int, float], None]
+FractionCallback = Callable[[float], None]
+UNKNOWN = -1.0
+_POLL_SECONDS = 0.5
+_PERCENT_PATTERN = re.compile(r"(\d+)\s+percent processed", re.IGNORECASE)
+
+
+def throttled(callback: Optional[FractionCallback]) -> Optional[FractionCallback]:
+    """Repassa a fração só quando o percentual inteiro muda (evita milhares de sinais para a interface)."""
+    if callback is None:
+        return None
+    last = [-1]
+
+    def report(fraction: float) -> None:
+        fraction = min(max(fraction, 0.0), 1.0)
+        percent = int(fraction * 100)
+        if percent != last[0]:
+            last[0] = percent
+            callback(fraction)
+
+    return report
+
+
+def sub_range(callback: Optional[FractionCallback], start: float, span: float) -> Optional[FractionCallback]:
+    """Converte a fração de uma etapa (0 a 1) para o trecho [start, start + span] da operação inteira."""
+    if callback is None:
+        return None
+    return lambda fraction: callback(start + span * min(max(fraction, 0.0), 1.0))
 
 
 class BackupAlreadyRunning(RuntimeError):
@@ -175,6 +204,27 @@ def get_mysql_databases_and_version(creds: MySQLCredentials) -> Tuple[List[str],
         connection.close()
 
 
+def mysql_database_sizes(creds: MySQLCredentials) -> Dict[str, int]:
+    """Tamanho aproximado (dados + índices) de cada banco; vazio se o servidor não informar."""
+    try:
+        connection = connect_mysql(creds)
+    except Exception:
+        return {}
+    try:
+        cursor = connection.cursor()
+        try:
+            cursor.execute("SELECT table_schema, SUM(data_length + index_length) "
+                           "FROM information_schema.tables GROUP BY table_schema")
+            return {str(name): int(size or 0) for name, size in cursor.fetchall()}
+        finally:
+            cursor.close()
+    except Exception as exc:
+        main_log.info(f"MySQL: tamanho dos bancos indisponível, progresso sem estimativa ({exc}).")
+        return {}
+    finally:
+        connection.close()
+
+
 def list_mysql_databases(creds: MySQLCredentials) -> List[str]:
     databases, _version = get_mysql_databases_and_version(creds)
     return databases
@@ -245,6 +295,7 @@ def _run_mysqldump_cmd(
     partial: Path,
     extra_flags: List[str],
     charset: str = "utf8",
+    on_size: Optional[Callable[[int], None]] = None,
 ) -> subprocess.CompletedProcess:
     # IMPORTANTE: --defaults-extra-file DEVE ser o primeiro argumento do mysqldump
     command = [
@@ -262,15 +313,32 @@ def _run_mysqldump_cmd(
     env.pop("MYSQL_PWD", None)
     if creds.password:
         env["MYSQL_PWD"] = creds.password
-    return subprocess.run(
-        command,
-        env=env,
-        capture_output=True,
-        text=True,
-        errors="replace",
-        timeout=MYSQLDUMP_TIMEOUT,
-        creationflags=_NO_WINDOW,
-    )
+    # Popen em vez de run: enquanto o mysqldump roda, o tamanho do arquivo mostra o andamento.
+    # O stderr vai para um arquivo temporário para o pipe nunca encher e travar o processo.
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=errors,
+                                   creationflags=_NO_WINDOW)
+        deadline = time.monotonic() + MYSQLDUMP_TIMEOUT
+        try:
+            while True:
+                try:
+                    returncode = process.wait(timeout=_POLL_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() > deadline:
+                        raise subprocess.TimeoutExpired(command, MYSQLDUMP_TIMEOUT)
+                if on_size is not None:
+                    try:
+                        on_size(partial.stat().st_size)
+                    except OSError:
+                        pass
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        errors.seek(0)
+        stderr = errors.read().decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(command, returncode, "", stderr)
 
 
 def dump_is_complete(path: Path) -> bool:
@@ -287,9 +355,16 @@ def _dump_mysql(
     database: str,
     destination: Path,
     server_version: str = "",
+    estimate: Optional[int] = None,
+    on_fraction: Optional[FractionCallback] = None,
 ) -> BackupResult:
     partial = destination.with_name(destination.name + ".part")
     defaults_file: Optional[Path] = None
+    on_size = None
+    if estimate and on_fraction is not None:
+        # O .sql não tem o mesmo tamanho do banco: é uma estimativa, e só chega a 100% ao terminar
+        def on_size(size: int) -> None:
+            on_fraction(min(0.99, size / estimate))
 
     try:
         defaults_file = _write_mysql_defaults_file(creds)
@@ -302,21 +377,21 @@ def _dump_mysql(
         charset = mysql_charset(server_version)
         without_routines = False
 
-        process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset)
+        process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset, on_size)
         stderr = (process.stderr or "").strip()
 
         # Um mysqldump antigo (ex.: 5.1) não conhece utf8mb4: repete com utf8.
         if process.returncode != 0 and charset != "utf8" and "character set" in stderr.lower():
             main_log.info(f"MySQL: repetindo backup de '{database}' com charset utf8 (o mysqldump não aceita {charset}).")
             charset = "utf8"
-            process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset)
+            process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset, on_size)
             stderr = (process.stderr or "").strip()
 
         # Caso um mysqldump 8.0+ esteja sendo usado contra um servidor MySQL 5.1/5.5/5.7,
         # ele pode falhar reclamando de COLUMN_STATISTICS (1109). Reexecuta desativando a flag.
         if process.returncode != 0 and "column_statistics" in stderr.lower():
             flags.append("--column-statistics=0")
-            process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset)
+            process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset, on_size)
             stderr = (process.stderr or "").strip()
 
         # Caso o usuário não tenha permissão de leitura em mysql.proc no MySQL 5.1 para --routines,
@@ -327,7 +402,7 @@ def _dump_mysql(
             )
             flags.remove("--routines")
             without_routines = True
-            process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset)
+            process = _run_mysqldump_cmd(mysqldump, defaults_file, creds, database, partial, flags, charset, on_size)
             stderr = (process.stderr or "").strip()
 
         if process.returncode != 0:
@@ -339,6 +414,8 @@ def _dump_mysql(
 
         # Só substitui o backup anterior quando o novo foi gerado com sucesso
         os.replace(partial, destination)
+        if on_fraction is not None:
+            on_fraction(1.0)
         if stderr:
             main_log.info(f"MySQL: avisos do mysqldump para '{database}': {stderr}")
         ver_info = f" (servidor {server_version})" if server_version else ""
@@ -484,11 +561,17 @@ def backup_mysql(settings: AppSettings, creds: MySQLCredentials, stamp: str,
 
     results = []
     targets = [database for database in databases if database.lower() not in MYSQL_EXCLUDED_DATABASES]
+    sizes = mysql_database_sizes(creds) if on_progress is not None else {}
     for index, database in enumerate(targets):
+        label = f"MySQL: {database}"
+        on_fraction = None
         if on_progress is not None:
-            on_progress(f"MySQL: {database}", index, len(targets))
+            on_progress(label, index, len(targets), 0.0 if sizes.get(database) else UNKNOWN)
+            on_fraction = throttled(lambda fraction, label=label, index=index:
+                                    on_progress(label, index, len(targets), fraction))
         destination = folder / backup_file_name(database, stamp, ".sql")
-        result = _dump_mysql(mysqldump, creds, database, destination, server_version)
+        result = _dump_mysql(mysqldump, creds, database, destination, server_version,
+                             sizes.get(database), on_fraction)
         results.append(result)
         if result.success:  # uma falha nunca apaga os backups anteriores
             apply_retention(folder, database, ".sql", settings.retention_days)
@@ -652,12 +735,23 @@ def quote_literal(text: str) -> str:
     return "N'" + text.replace("'", "''") + "'"
 
 
-def execute_all(cursor, statement: str) -> None:
+def _report_percent(cursor, on_percent: Optional[FractionCallback]) -> None:
+    """Lê as mensagens "N percent processed" que o SQL Server envia com WITH STATS."""
+    if on_percent is None:
+        return
+    for message in getattr(cursor, "messages", None) or []:  # pyodbc 4.0.31+
+        text = message[1] if isinstance(message, (tuple, list)) and len(message) > 1 else str(message)
+        for match in _PERCENT_PATTERN.finditer(str(text)):
+            on_percent(min(int(match.group(1)), 100) / 100)
+
+
+def execute_all(cursor, statement: str, on_percent: Optional[FractionCallback] = None) -> None:
     cursor.execute(statement)
+    _report_percent(cursor, on_percent)
     # É obrigatório consumir todas as mensagens de progresso do BACKUP e do RESTORE
     # em SQL Server 2008–2019; caso contrário o comando é abortado ao fechar a conexão.
     while cursor.nextset():
-        pass
+        _report_percent(cursor, on_percent)
 
 
 def sqlserver_backup_path(settings: AppSettings, file_name: str) -> str:
@@ -669,15 +763,18 @@ def sqlserver_backup_path(settings: AppSettings, file_name: str) -> str:
     return str(folder / file_name)
 
 
-def backup_and_verify(cursor, database: str, destination: str) -> None:
+def backup_and_verify(cursor, database: str, destination: str,
+                      on_fraction: Optional[FractionCallback] = None) -> None:
     # Sintaxe T-SQL compatível de SQL Server 2008 até 2019+:
     # WITH INIT, FORMAT sobrescreve o arquivo (caso dois backups caiam no mesmo
     # minuto) em vez de acrescentar um novo backup ao mesmo .bak.
     disk = quote_literal(destination)
     # WITH CHECKSUM (SQL Server 2005+) detecta páginas corrompidas já na hora do backup
+    # STATS = 5: o servidor avisa a cada 5%; a gravação conta 90% e a verificação os 10% restantes
     execute_all(cursor, f"BACKUP DATABASE {quote_identifier(database)} TO DISK = {disk} "
-                        "WITH INIT, FORMAT, CHECKSUM")
-    execute_all(cursor, f"RESTORE VERIFYONLY FROM DISK = {disk} WITH CHECKSUM")
+                        "WITH INIT, FORMAT, CHECKSUM, STATS = 5", sub_range(on_fraction, 0.0, 0.9))
+    execute_all(cursor, f"RESTORE VERIFYONLY FROM DISK = {disk} WITH CHECKSUM, STATS = 5",
+                sub_range(on_fraction, 0.9, 0.1))
 
 
 def list_sqlserver_databases(cursor) -> List[str]:
@@ -705,10 +802,10 @@ def list_sqlserver_databases(cursor) -> List[str]:
 
 
 def _backup_one_sqlserver(cursor, settings: AppSettings, database: str, stamp: str,
-                          ver_info: str) -> BackupResult:
+                          ver_info: str, on_fraction: Optional[FractionCallback] = None) -> BackupResult:
     destination = sqlserver_backup_path(settings, backup_file_name(database, stamp, ".bak"))
     try:
-        backup_and_verify(cursor, database, destination)
+        backup_and_verify(cursor, database, destination, on_fraction)
     except Exception as exc:
         # Um .bak incompleto com nome válido apareceria como restaurável: remove, se esta máquina o enxerga
         try:
@@ -755,9 +852,13 @@ def backup_sqlserver(settings: AppSettings, creds: SQLServerCredentials, stamp: 
         except Exception as exc:
             return [BackupResult("SQL Server", "-", False, f"Erro ao listar os bancos do SQL Server: {exc}")]
         for index, database in enumerate(targets):
+            label = f"SQL Server: {database}"
+            on_fraction = None
             if on_progress is not None:
-                on_progress(f"SQL Server: {database}", index, len(targets))
-            results.append(_backup_one_sqlserver(cursor, settings, database, stamp, ver_info))
+                on_progress(label, index, len(targets), 0.0)
+                on_fraction = throttled(lambda fraction, label=label, index=index:
+                                        on_progress(label, index, len(targets), fraction))
+            results.append(_backup_one_sqlserver(cursor, settings, database, stamp, ver_info, on_fraction))
         cursor.close()
     finally:
         connection.close()
@@ -796,9 +897,9 @@ def run_backup(origin: str = "manual", on_progress: Optional[ProgressCallback] =
                 # roda, o SQL Server conta como uma etapa.
                 sql_steps = 1 if settings.use_sql_server else 0
 
-                def mysql_progress(label: str, done: int, total: int) -> None:
+                def mysql_progress(label: str, done: int, total: int, fraction: float) -> None:
                     if on_progress is not None:
-                        on_progress(label, done, total + sql_steps)
+                        on_progress(label, done, total + sql_steps, fraction)
 
                 # Uma falha inesperada em um servidor não pode impedir o backup do outro
                 if settings.use_mysql:
@@ -810,13 +911,13 @@ def run_backup(origin: str = "manual", on_progress: Optional[ProgressCallback] =
                 if settings.use_sql_server:
                     before = len(report.results)
 
-                    def sql_progress(label: str, done: int, total: int) -> None:
+                    def sql_progress(label: str, done: int, total: int, fraction: float) -> None:
                         if on_progress is not None:
-                            on_progress(label, before + done, before + total)
+                            on_progress(label, before + done, before + total, fraction)
 
                     try:
                         if on_progress is not None:
-                            on_progress("SQL Server: conectando", before, before + 1)
+                            on_progress("SQL Server: conectando", before, before + 1, UNKNOWN)
                         report.results += backup_sqlserver(settings, creds.sqlserver, stamp, sql_progress)
                     except Exception as exc:
                         exception_log.exception("Erro inesperado no backup do SQL Server")

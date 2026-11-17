@@ -221,6 +221,9 @@ def probe_sqlserver(creds: SQLServerCredentials) -> str:
 SAVE_ERRORS = (OSError, ValueError, configparser.Error)
 
 
+PROGRESS_STEPS = 1000  # resolução das barras de progresso (0,1%)
+
+
 class _BackgroundCallSignals(QObject):
     finished = pyqtSignal(str, object)  # resultado, exceção (ou None)
 
@@ -240,6 +243,36 @@ class BackgroundCall(QRunnable):
         except Exception as exc:
             result, error = "", exc
         self.signals.finished.emit(result, error)
+
+
+class _RestoreSignals(QObject):
+    progress = pyqtSignal(str, float)   # etapa, fração da restauração inteira
+    finished = pyqtSignal(str, object)  # mensagem, exceção (ou None)
+
+
+class _RestoreTask(QRunnable):
+    def __init__(self, request: RestoreRequest):
+        super().__init__()
+        self.request = request
+        self.signals = _RestoreSignals()
+
+    def run(self) -> None:  # executa na thread do pool
+        try:
+            message, error = restore_backup(self.request, self.signals.progress.emit), None
+        except Exception as exc:
+            message, error = "", exc
+        self.signals.finished.emit(message, error)
+
+
+def progress_value(done: int, total: int, fraction: float) -> int:
+    """Valor da barra (0 a PROGRESS_STEPS) ou -1 quando não há como medir (barra indeterminada)."""
+    if total <= 0:
+        return -1
+    if fraction >= 0:
+        return int(PROGRESS_STEPS * (done + min(fraction, 1.0)) / total)
+    if total > 1:
+        return int(PROGRESS_STEPS * done / total)
+    return -1
 
 
 def start_connection_test(tests: list, button: QPushButton, status: StatusLine, engine: str, probe, creds) -> None:
@@ -1280,11 +1313,14 @@ class MainWindow(QMainWindow):
         self._render_history(entries)
 
     def _show_progress(self, running: bool) -> None:
-        """Barra na tela e na barra de tarefas; com um banco só não há etapas a mostrar, então fica indeterminada."""
+        """Barra na tela e na barra de tarefas: porcentagem real quando o banco atual informa o andamento,
+        avanço por banco quando não informa, e indeterminada quando não há nada a medir."""
         progress = self.scheduler.progress if running else None
-        maximum, value = (progress[2], progress[1]) if progress and progress[2] > 1 else (0, 0)
+        value = progress_value(progress[1], progress[2], progress[3]) if progress else -1
+        maximum, value = (PROGRESS_STEPS, value) if value >= 0 else (0, 0)
         self.progress_bar.setRange(0, maximum)
         self.progress_bar.setValue(value)
+        self.progress_bar.setTextVisible(maximum > 0)
         self.progress_bar.setVisible(running)
         if self._taskbar is not None:
             taskbar = self._taskbar.progress()
@@ -1548,6 +1584,9 @@ class RestoreDialog(QDialog):
             self._task is None and self._selected() is not None and bool(target) and not problem and confirmed)
 
     def _set_running(self, running: bool) -> None:
+        if running:
+            self.progress.setRange(0, 0)  # indeterminada até a primeira etapa
+            self.progress.setTextVisible(False)
         self.progress.setVisible(running)
         for widget in (self.backups, self.browse_button, self.new_radio, self.replace_radio, self.target,
                        self.confirm, self.close_button):
@@ -1557,12 +1596,19 @@ class RestoreDialog(QDialog):
         backup = self._selected()
         request = RestoreRequest(backup.engine, str(backup.path), self.target.text().strip(),
                                  self.replace_radio.isChecked())
-        self._task = BackgroundCall(restore_backup, request)
+        self._task = _RestoreTask(request)
+        self._task.signals.progress.connect(self._on_progress)
         self._task.signals.finished.connect(self._on_finished)
         self._set_running(True)
         self._update_state()
         self.status.show_message(history.LEVEL_RUNNING, f"Restaurando no banco '{request.target}'...")
         QThreadPool.globalInstance().start(self._task)
+
+    def _on_progress(self, label: str, fraction: float) -> None:
+        self.progress.setRange(0, PROGRESS_STEPS)
+        self.progress.setValue(int(PROGRESS_STEPS * min(max(fraction, 0.0), 1.0)))
+        self.progress.setTextVisible(True)
+        self.status.show_message(history.LEVEL_RUNNING, f"{label}: {int(fraction * 100)}%")
 
     def _on_finished(self, message: str, error) -> None:
         self._task = None

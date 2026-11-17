@@ -36,7 +36,7 @@ _WEEKDAY_JOBS = {
 
 class _WorkerSignals(QObject):
     finished = pyqtSignal(object)  # BackupReport
-    progress = pyqtSignal(str, int, int)  # banco atual, concluídos, total
+    progress = pyqtSignal(str, int, int, float)  # banco atual, concluídos, total, fração do banco (-1 = sem medida)
 
 
 class _BackupTask(QRunnable):
@@ -72,7 +72,7 @@ class BackupScheduler(QObject):
         self._pool.setMaxThreadCount(1)
         self._current_task: Optional[_BackupTask] = None
         self._paused = False
-        self.progress: Optional[Tuple[str, int, int]] = None  # banco atual, concluídos, total
+        self.progress: Optional[Tuple[str, int, int, float]] = None  # banco atual, concluídos, total, fração
         self.last_report: Optional[BackupReport] = None
 
     # ------------------------------------------------------------------ ciclo de vida
@@ -134,8 +134,9 @@ class BackupScheduler(QObject):
                                   settings.use_mysql or settings.use_sql_server, self.is_running,
                                   paused=self._paused)
         if self.is_running and self.progress is not None:
-            label, done, total = self.progress
-            health.detail = f"{label} ({done + 1} de {total})"
+            label, done, total, fraction = self.progress
+            percent = f" {int(fraction * 100)}%" if fraction >= 0 else ""
+            health.detail = f"{label}{percent} ({done + 1} de {total})"
         return health
 
     def _tick(self) -> None:
@@ -165,8 +166,8 @@ class BackupScheduler(QObject):
         self._pool.start(task)
         return True
 
-    def _on_progress(self, label: str, done: int, total: int) -> None:  # executa na thread da interface
-        self.progress = (label, done, total)
+    def _on_progress(self, label: str, done: int, total: int, fraction: float) -> None:  # thread da interface
+        self.progress = (label, done, total, fraction)
         self.backup_progress.emit()
 
     def _on_finished(self, report: BackupReport) -> None:  # executa na thread da interface
