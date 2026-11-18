@@ -619,6 +619,34 @@ def apply_retention(folder: Path, database: str, extension: str, keep_days: int,
         main_log.info(f"Retenção: {removed} backup(s) antigo(s) de {database} apagado(s) em '{folder}'.")
     return removed
 
+_PART_SUFFIXES = (".sql.part", ".sql.gz.part", ".bak.part")
+
+
+def cleanup_stale_parts(folder: Path, max_age_seconds: float = 3600) -> int:
+    """Apaga temporários (.sql.part, .sql.gz.part, .bak.part) abandonados há mais de `max_age_seconds`.
+
+    Arquivos recentes ficam: podem ser de um backup em andamento. Retorna quantos foram apagados.
+    """
+    removed = 0
+    try:
+        entries = list(Path(folder).iterdir())
+    except OSError:
+        return 0
+    limit = time.time() - max_age_seconds
+    for path in entries:
+        if not path.name.lower().endswith(_PART_SUFFIXES):
+            continue
+        try:
+            if path.is_file() and path.stat().st_mtime < limit:
+                path.unlink()
+                removed += 1
+        except OSError as exc:
+            error_log.error(f"Não foi possível apagar o temporário antigo '{path}': {exc}")
+    if removed:
+        main_log.info(f"{removed} arquivo(s) temporário(s) antigo(s) apagado(s) em '{folder}'.")
+    return removed
+
+
 def backup_mysql(settings: AppSettings, creds: MySQLCredentials, stamp: str,
                  on_progress: Optional[ProgressCallback] = None) -> List[BackupResult]:
     if not creds.configured:
@@ -643,6 +671,7 @@ def backup_mysql(settings: AppSettings, creds: MySQLCredentials, stamp: str,
 
     folder = settings.backup_root / MYSQL_FOLDER
     folder.mkdir(parents=True, exist_ok=True)
+    cleanup_stale_parts(folder)
 
     results = []
     targets = [database for database in databases if database.lower() not in MYSQL_EXCLUDED_DATABASES]
@@ -855,7 +884,10 @@ _compression_fallback_logged = False
 def _compression_unsupported(exc: Exception) -> bool:
     """Erro 1844: a edição (Express, 2008 não Enterprise...) não aceita BACKUP ... WITH COMPRESSION."""
     text = str(exc)
-    return "1844" in text or ("compression" in text.lower() and "not supported" in text.lower())
+    lower = text.lower()
+    if "compress" in lower and re.search(r"\(1844\)", text):
+        return True
+    return "compression" in lower and "not supported" in lower
 
 
 def backup_and_verify(cursor, database: str, destination: str,
@@ -893,8 +925,13 @@ def backup_and_verify(cursor, database: str, destination: str,
                     _compression_fallback_logged = True
                     main_log.info("SQL Server: o servidor não aceita BACKUP WITH COMPRESSION "
                                   f"(edição sem suporte); gravando sem compressão. Detalhe: {exc}")
-                if Path(written).is_file():  # a tentativa pode ter deixado o arquivo vazio
-                    Path(written).unlink()
+                try:
+                    if Path(written).is_file():  # a tentativa pode ter deixado o arquivo vazio
+                        Path(written).unlink()
+                except OSError as unlink_error:
+                    # INIT, FORMAT da repetição sobrescreve o arquivo de qualquer forma
+                    error_log.error(f"Não foi possível apagar o arquivo da tentativa com compressão "
+                                    f"'{written}': {unlink_error}")
                 run_backup(False)
         else:
             run_backup(False)
@@ -980,6 +1017,12 @@ def backup_sqlserver(settings: AppSettings, creds: SQLServerCredentials, stamp: 
             targets = list_sqlserver_databases(cursor)
         except Exception as exc:
             return [BackupResult("SQL Server", "-", False, f"Erro ao listar os bancos do SQL Server: {exc}")]
+        try:
+            local_folder = Path(sqlserver_backup_path(settings, "x.bak")).parent
+            if local_folder.is_dir():
+                cleanup_stale_parts(local_folder)
+        except Exception as exc:
+            main_log.info(f"SQL Server: limpeza de temporários ignorada: {exc}")
         for index, database in enumerate(targets):
             label = f"SQL Server: {database}"
             on_fraction = None

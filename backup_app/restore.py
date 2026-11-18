@@ -10,19 +10,21 @@ Assim como backup.py, este módulo não usa Qt. Regras de segurança:
   gravaria em outro lugar que não o destino informado.
 """
 
+import gzip
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import zlib
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 from typing import Callable, List, Optional, Tuple
 
 from .backup import (
-    BackupAlreadyRunning, FractionCallback, MYSQL_FOLDER, SAFETY_SUFFIX, STAMP_FORMAT_SECONDS, _NO_WINDOW, _dump_mysql,
+    BackupAlreadyRunning, DUMP_END_MARKER, FractionCallback, is_gzip, MYSQL_FOLDER, SAFETY_SUFFIX, STAMP_FORMAT_SECONDS, _NO_WINDOW, _dump_mysql,
     _write_mysql_defaults_file, backup_and_verify, backup_file_name, backup_locations, connect_mysql,
     connect_sqlserver, dump_is_complete, dump_reader, execute_all, find_mysqldump, get_mysql_databases_and_version,
     list_backups, mysql_database_sizes, quote_identifier, quote_literal, sqlserver_backup_path, sub_range,
@@ -39,6 +41,9 @@ ENGINE_SQLSERVER = "SQL Server"
 
 MYSQL_RESTORE_TIMEOUT = 4 * 60 * 60
 _IMPORT_CHUNK = 1024 * 1024
+_CHECK_LINE_CHUNK = 1024 * 1024
+# Teto de uma linha sem \n na conferência do dump (INSERTs em linha única podem ser grandes)
+MAX_DUMP_LINE = 64 * 1024 * 1024
 
 # Progresso da restauração: (etapa atual, fração da operação inteira de 0 a 1)
 RestoreProgress = Callable[[str, float], None]
@@ -106,21 +111,48 @@ def target_problem(target: str) -> Optional[str]:
 
 def check_sql_dump(path: Path) -> None:
     """Confere um .sql antes de tocar no servidor."""
+    not_complete = "Este arquivo não é um dump completo do mysqldump."
     try:
-        if not dump_is_complete(path):
-            raise RestoreError("Este arquivo não é um dump completo do mysqldump.")
-        with dump_reader(path) as (file, _position):
-            in_insert = False  # linhas dentro de um INSERT multilinha são dados, não comandos
-            for line in file:
-                if in_insert:
-                    in_insert = not line.rstrip().endswith(b";")
-                    continue
-                if _INSERT_START.match(line):
-                    in_insert = not line.rstrip().endswith(b";")
-                    continue
-                if _OWN_DATABASE.match(line):
-                    raise RestoreError("Este arquivo escolhe o próprio banco (USE ou CREATE DATABASE), "
-                                       "então não gravaria no destino informado.")
+        compressed = is_gzip(path)
+        # .sql simples: o marcador final se confere barato pelo fim do arquivo.
+        # .gz: o marcador é conferido no mesmo laço, para descomprimir uma vez só.
+        if not compressed and not dump_is_complete(path):
+            raise RestoreError(not_complete)
+        tail = b""
+        try:
+            with dump_reader(path) as (file, _position):
+                in_insert = False  # linhas dentro de um INSERT multilinha são dados, não comandos
+                first = b""
+                line_length = 0
+                while True:
+                    chunk = file.readline(_CHECK_LINE_CHUNK)
+                    if not chunk:
+                        break
+                    if compressed:
+                        tail = (tail + chunk)[-1024:]
+                    if line_length == 0:
+                        first = chunk
+                    line_length += len(chunk)
+                    if line_length > MAX_DUMP_LINE:
+                        raise RestoreError("Este arquivo tem uma linha grande demais para um dump do mysqldump.")
+                    if not (chunk.endswith(b"\n") or len(chunk) < _CHECK_LINE_CHUNK):
+                        continue  # a linha continua no próximo pedaço
+                    line_length = 0
+                    if in_insert:
+                        in_insert = not chunk.rstrip().endswith(b";")
+                    elif _INSERT_START.match(first):
+                        in_insert = not chunk.rstrip().endswith(b";")
+                    elif _OWN_DATABASE.match(first):
+                        raise RestoreError("Este arquivo escolhe o próprio banco (USE ou CREATE DATABASE), "
+                                           "então não gravaria no destino informado.")
+        except (EOFError, zlib.error):
+            raise RestoreError(not_complete)
+        except OSError as exc:
+            if compressed and isinstance(exc, gzip.BadGzipFile):
+                raise RestoreError(not_complete)
+            raise
+        if compressed and DUMP_END_MARKER not in tail:
+            raise RestoreError(not_complete)
     except OSError as exc:
         raise RestoreError(f"Não foi possível ler o arquivo: {exc}")
 
@@ -179,16 +211,29 @@ def _import_dump(client: str, creds: MySQLCredentials, target: str, path: str,
             watchdog = threading.Timer(MYSQL_RESTORE_TIMEOUT, expire)
             watchdog.daemon = True
             watchdog.start()
+            read_error = None
             try:
-                try:
-                    for chunk in iter(lambda: dump.read(_IMPORT_CHUNK), b""):
+                while True:
+                    try:
+                        chunk = dump.read(_IMPORT_CHUNK)
+                    except (OSError, EOFError, zlib.error) as exc:
+                        read_error = exc  # arquivo ilegível/corrompido: não é culpa do cliente
+                        break
+                    if not chunk:
+                        break
+                    try:
                         process.stdin.write(chunk)
-                        if on_fraction is not None:
-                            # posição no arquivo em disco: num .gz acompanha o tamanho comprimido
-                            on_fraction(min(1.0, position() / total))
+                    except OSError:
+                        break  # o cliente terminou antes (erro no SQL): o motivo está no stderr
+                    if on_fraction is not None:
+                        # posição no arquivo em disco: num .gz acompanha o tamanho comprimido
+                        on_fraction(min(1.0, position() / total))
+                if read_error is not None:
+                    process.kill()  # não deixa o cliente com um SQL pela metade
+                try:
                     process.stdin.close()
                 except OSError:
-                    pass  # o cliente terminou antes (erro no SQL): o motivo está no stderr
+                    pass
                 returncode = process.wait()
             except BaseException:
                 process.kill()
@@ -203,6 +248,8 @@ def _import_dump(client: str, creds: MySQLCredentials, target: str, path: str,
             os.unlink(defaults_file)
         except OSError:
             pass
+    if read_error is not None:
+        raise RestoreError(f"arquivo de backup corrompido ou ilegível: {read_error}")
     if timed_out.is_set():
         raise RestoreError("tempo limite excedido")
     if returncode != 0:

@@ -1164,8 +1164,9 @@ class MainWindow(QMainWindow):
 
         self.checkbox_compress = QCheckBox("Comprimir os backups")
         self.checkbox_compress.setToolTip(
-            "MySQL: grava .sql.gz (bem menor). SQL Server: usa BACKUP ... WITH COMPRESSION quando a\n"
-            "edição do servidor aceita; senão grava sem compressão. Backups antigos continuam valendo.")
+            "MySQL: grava .sql.gz (bem menor), mas precisa de espaço temporário para o dump e o .gz\n"
+            "ao mesmo tempo. SQL Server: usa BACKUP ... WITH COMPRESSION quando a edição do servidor\n"
+            "aceita; senão grava sem compressão. Backups antigos continuam valendo.")
         layout.addWidget(self.checkbox_compress)
 
         layout.addStretch(1)
