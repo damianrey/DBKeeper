@@ -225,6 +225,22 @@ def _stage(on_progress: Optional[RestoreProgress], label: str, start: float,
     return throttled(sub_range(lambda fraction: on_progress(label, fraction), start, span))
 
 
+def _recover_mysql(client: str, creds: MySQLCredentials, target: str, quoted: str, safety_copy: str) -> bool:
+    """Recria o banco e reimporta a cópia de segurança. Devolve True se deu certo."""
+    try:
+        try:
+            _mysql_statement(creds, f"DROP DATABASE IF EXISTS {quoted}")  # descarta o que ficou pela metade
+        except Exception as drop_error:
+            error_log.error(f"Recuperação de '{target}': não foi possível limpar o banco: {drop_error}")
+        _mysql_statement(creds, f"CREATE DATABASE {quoted}")
+        _import_dump(client, creds, target, safety_copy)
+        main_log.info(f"Banco '{target}' recuperado a partir de '{safety_copy}'.")
+        return True
+    except Exception as recover_error:
+        error_log.error(f"Recuperação de '{target}' a partir de '{safety_copy}' falhou: {recover_error}")
+        return False
+
+
 def _restore_mysql(request: RestoreRequest, settings: AppSettings, creds: MySQLCredentials,
                    on_progress: Optional[RestoreProgress] = None) -> str:
     check_sql_dump(Path(request.path))
@@ -252,7 +268,10 @@ def _restore_mysql(request: RestoreRequest, settings: AppSettings, creds: MySQLC
                      _stage(on_progress, "Restaurando", start, 1.0 - start))
     except Exception as exc:
         if safety_copy:
-            raise RestoreError(f"A restauração falhou e o banco '{request.target}' ficou incompleto ou foi removido. "
+            recovered = _recover_mysql(client, creds, request.target, quoted, safety_copy)
+            outcome = ("O conteúdo anterior foi recuperado a partir da cópia de segurança." if recovered
+                       else "A recuperação automática falhou: o banco pode estar removido ou incompleto.")
+            raise RestoreError(f"A restauração falhou. {outcome} "
                                f"O conteúdo anterior está em '{safety_copy}'. Erro: {exc}")
         try:
             _mysql_statement(creds, f"DROP DATABASE {quoted}")  # só apaga o que foi criado acima
@@ -364,18 +383,38 @@ def _success_text(request: RestoreRequest, safety_copy: Optional[str]) -> str:
     return text
 
 
+_restores_running = 0
+_restores_guard = threading.Lock()
+
+
+def is_restore_running() -> bool:
+    """True enquanto há uma restauração em andamento neste processo."""
+    return _restores_running > 0
+
+
 def restore_backup(request: RestoreRequest, on_progress: Optional[RestoreProgress] = None) -> str:
     """Restaura o backup e devolve a mensagem de sucesso.
 
     Lança BackupAlreadyRunning durante um backup (a mesma trava impede que um
     backup copie um banco pela metade) e RestoreError nas demais falhas.
     """
+    global _restores_running
     problem = target_problem(request.target)
     if problem:
         raise RestoreError(problem)
     lock = InterProcessLock(BACKUP_LOCK_FILE)
     if not lock.acquire():
         raise BackupAlreadyRunning("Há um backup em andamento. Tente de novo quando ele terminar.")
+    with _restores_guard:
+        _restores_running += 1
+    try:
+        return _run_restore(request, on_progress, lock)
+    finally:
+        with _restores_guard:
+            _restores_running -= 1
+
+
+def _run_restore(request: RestoreRequest, on_progress: Optional[RestoreProgress], lock) -> str:
 
     action = "substituindo" if request.replace else "em banco novo"
     main_log.info(f"Restauração iniciada ({action}): '{request.path}' em '{request.target}'.")

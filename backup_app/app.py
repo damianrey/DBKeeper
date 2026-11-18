@@ -14,6 +14,7 @@ from .icons import apply_theme, icon, tray_icon
 from .locks import InterProcessLock
 from .log_config import error_log, main_log
 from .paths import APP_LOCK_FILE, BASE_DIR, image
+from .restore import is_restore_running
 from .scheduler import BackupScheduler
 from .settings import DAY_LABELS, day_of, load_settings
 from .ui import LoginScreen, MainWindow
@@ -238,6 +239,10 @@ class BackupApplication(QObject):
 
     def request_quit(self) -> None:
         if self.main_window.isVisible() and not self.main_window.confirm_unsaved():
+            return
+        if is_restore_running():
+            QMessageBox.warning(None, APP_NAME, "Uma restauração está em andamento.\n"
+                                "Aguarde o término para encerrar o programa.")
             return
         if self.scheduler.is_running:
             answer = QMessageBox.question(
