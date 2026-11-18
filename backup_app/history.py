@@ -78,8 +78,19 @@ def record(report) -> None:
     }
     try:
         HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(HISTORY_FILE, "a", encoding="utf-8") as file:
-            file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        prefix = ""
+        try:
+            if HISTORY_FILE.stat().st_size > 0:
+                with open(HISTORY_FILE, "rb") as probe:
+                    probe.seek(-1, os.SEEK_END)
+                    if probe.read(1) != b"\n":  # linha truncada: não colar o novo registro nela
+                        prefix = "\n"
+        except OSError:
+            pass
+        with open(HISTORY_FILE, "a", encoding="utf-8", newline="") as file:
+            file.write(prefix + json.dumps(entry, ensure_ascii=False) + "\n")
+            file.flush()
+            os.fsync(file.fileno())
         _trim()
     except Exception as exc:  # um erro aqui nunca pode invalidar um backup já concluído
         error_log.error(f"Não foi possível gravar o histórico de backups: {exc}")
