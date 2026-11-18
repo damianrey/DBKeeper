@@ -25,7 +25,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from .locks import InterProcessLock
 from . import history
 from .log_config import error_log, exception_log, main_log
-from .paths import BACKUP_LOCK_FILE
+from .paths import BACKUP_LOCK_FILE, CONTENT_DIR
 from .security import SecretBox, load_key
 from .settings import (
     AppSettings, MySQLCredentials, SQLServerCredentials, load_credentials, load_settings,
@@ -257,16 +257,20 @@ def _write_mysql_defaults_file(creds: MySQLCredentials) -> Path:
     * Não expõe a senha na lista de processos do Windows;
     * Trata corretamente caracteres especiais (#, ;, ", ', espaços) na senha.
     """
-    escaped_pwd = creds.password.replace("\\", "\\\\").replace('"', '\\"')
-    escaped_user = creds.user.replace("\\", "\\\\").replace('"', '\\"')
+    def escape(value: str) -> str:
+        return value.replace("\\", "\\\\").replace('"', '\\"')
+
     content = (
         "[client]\n"
-        f'host="{creds.host}"\n'
+        f'host="{escape(creds.host)}"\n'
         f"port={int(creds.port)}\n"
-        f'user="{escaped_user}"\n'
-        f'password="{escaped_pwd}"\n'
+        f'user="{escape(creds.user)}"\n'
+        f'password="{escape(creds.password)}"\n'
     )
-    fd, temp_path = tempfile.mkstemp(prefix="bp_mysql_", suffix=".cnf", text=True)
+    # Pasta do próprio programa (não o %TEMP% compartilhado) para o arquivo com a senha
+    secret_dir = CONTENT_DIR / "tmp"
+    secret_dir.mkdir(parents=True, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix="bp_mysql_", suffix=".cnf", text=True, dir=str(secret_dir))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
@@ -310,9 +314,7 @@ def _run_mysqldump_cmd(
         database,
     ]
     env = os.environ.copy()
-    env.pop("MYSQL_PWD", None)
-    if creds.password:
-        env["MYSQL_PWD"] = creds.password
+    env.pop("MYSQL_PWD", None)  # a senha vai só pelo --defaults-extra-file
     # Popen em vez de run: enquanto o mysqldump roda, o tamanho do arquivo mostra o andamento.
     # O stderr vai para um arquivo temporário para o pipe nunca encher e travar o processo.
     with tempfile.TemporaryFile() as errors:
@@ -453,7 +455,8 @@ def _dump_mysql(
 # vários backups por dia. Os antigos são apagados pela retenção, não sobrescritos.
 STAMP_FORMAT = "%Y-%m-%d_%H%M"
 SAFETY_SUFFIX = "_antes_da_restauracao"  # cópia feita antes de substituir um banco
-_STAMP_PATTERN = r"(\d{4}-\d{2}-\d{2}_\d{4})"
+STAMP_FORMAT_SECONDS = "%Y-%m-%d_%H%M%S"  # cópias de segurança: dois "substituir" no mesmo minuto
+_STAMP_PATTERN = r"(\d{4}-\d{2}-\d{2}_\d{4}(?:\d{2})?)"
 
 
 _INVALID_FILE_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -477,7 +480,8 @@ def list_backups(folder: Path, extension: str) -> Dict[str, List[Tuple[datetime,
         if not match:
             continue
         try:
-            moment = datetime.strptime(match.group(2), STAMP_FORMAT)
+            text = match.group(2)
+            moment = datetime.strptime(text, STAMP_FORMAT_SECONDS if len(text) > 15 else STAMP_FORMAT)
         except ValueError:
             continue
         backups.setdefault(match.group(1), []).append((moment, path))
@@ -768,13 +772,33 @@ def backup_and_verify(cursor, database: str, destination: str,
     # Sintaxe T-SQL compatível de SQL Server 2008 até 2019+:
     # WITH INIT, FORMAT sobrescreve o arquivo (caso dois backups caiam no mesmo
     # minuto) em vez de acrescentar um novo backup ao mesmo .bak.
-    disk = quote_literal(destination)
-    # WITH CHECKSUM (SQL Server 2005+) detecta páginas corrompidas já na hora do backup
-    # STATS = 5: o servidor avisa a cada 5%; a gravação conta 90% e a verificação os 10% restantes
-    execute_all(cursor, f"BACKUP DATABASE {quote_identifier(database)} TO DISK = {disk} "
-                        "WITH INIT, FORMAT, CHECKSUM, STATS = 5", sub_range(on_fraction, 0.0, 0.9))
-    execute_all(cursor, f"RESTORE VERIFYONLY FROM DISK = {disk} WITH CHECKSUM, STATS = 5",
-                sub_range(on_fraction, 0.9, 0.1))
+    # Pasta visível desta máquina: grava em nome.bak.part (que a lista de restauração e a
+    # retenção ignoram), verifica e só então renomeia. Assim uma queda no meio não deixa um
+    # .bak de aparência válida, nem um backup do mesmo minuto é sobrescrito antes da hora.
+    # Pasta remota/inacessível: o SQL Server grava direto no nome final, como antes.
+    final = Path(destination)
+    use_part = final.parent.is_dir()
+    written = destination + ".part" if use_part else destination
+    if not use_part:
+        main_log.info(f"Backup do SQL Server gravado direto em '{destination}' "
+                      "(pasta não acessível desta máquina; sem arquivo temporário).")
+    disk = quote_literal(written)
+    try:
+        # WITH CHECKSUM (SQL Server 2005+) detecta páginas corrompidas já na hora do backup
+        # STATS = 5: o servidor avisa a cada 5%; a gravação conta 90% e a verificação os 10% restantes
+        execute_all(cursor, f"BACKUP DATABASE {quote_identifier(database)} TO DISK = {disk} "
+                            "WITH INIT, FORMAT, CHECKSUM, STATS = 5", sub_range(on_fraction, 0.0, 0.9))
+        execute_all(cursor, f"RESTORE VERIFYONLY FROM DISK = {disk} WITH CHECKSUM, STATS = 5",
+                    sub_range(on_fraction, 0.9, 0.1))
+        if use_part:
+            os.replace(written, destination)
+    except Exception:
+        try:
+            if Path(written).is_file():
+                Path(written).unlink()
+        except OSError as unlink_error:
+            error_log.error(f"Não foi possível apagar o backup incompleto '{written}': {unlink_error}")
+        raise
 
 
 def list_sqlserver_databases(cursor) -> List[str]:
@@ -807,12 +831,7 @@ def _backup_one_sqlserver(cursor, settings: AppSettings, database: str, stamp: s
     try:
         backup_and_verify(cursor, database, destination, on_fraction)
     except Exception as exc:
-        # Um .bak incompleto com nome válido apareceria como restaurável: remove, se esta máquina o enxerga
-        try:
-            if Path(destination).is_file():
-                Path(destination).unlink()
-        except OSError as unlink_error:
-            error_log.error(f"Não foi possível apagar o backup incompleto '{destination}': {unlink_error}")
+        # backup_and_verify já removeu o arquivo incompleto; um backup anterior do mesmo nome fica intacto
         return BackupResult("SQL Server", database, False,
                             f"Falha no backup da base de dados {database} do SQL. Erro: {exc}")
     # A retenção só roda se esta máquina enxerga o arquivo recém-gravado: é a

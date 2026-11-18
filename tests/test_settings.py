@@ -300,12 +300,13 @@ class CredentialsTests(TempConfigCase):
         self.assertIsNone(creds.sqlserver.port)
         self.assertEqual(creds.sqlserver.server, "s")  # valor nao cifrado e aceito
 
-    def test_wrong_key_returns_ciphertext_not_exception(self):
+    def test_wrong_key_gives_empty_values_not_ciphertext(self):
         settings.save_credentials(settings.DbCredentials(
             mysql=settings.MySQLCredentials(user="root", password="x")), self.box)
         other = security.SecretBox(Fernet.generate_key())
         creds = settings.load_credentials(other)  # nao deve lancar
-        self.assertNotEqual(creds.mysql.user, "root")
+        self.assertEqual(creds.mysql.user, "")
+        self.assertEqual(creds.mysql.password, "")
 
     def test_clearing_a_value_persists(self):
         creds = settings.DbCredentials(mysql=settings.MySQLCredentials(user="root", password="x"))

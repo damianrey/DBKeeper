@@ -13,7 +13,7 @@ from typing import Iterable, List, Optional, Set, Tuple
 
 from .log_config import error_log
 from .paths import BASE_DIR, DB_CREDENTIALS_FILE, SETTINGS_FILE, atomic_write_text
-from .security import SecretBox
+from .security import CryptoKeyError, SecretBox
 
 # A posição na tupla corresponde a datetime.weekday() (0 = segunda-feira).
 # Os nomes sem acento são as chaves usadas no settings.ini e nos nomes dos arquivos.
@@ -358,7 +358,15 @@ def load_credentials(box: SecretBox) -> DbCredentials:
     config = _read_config(DB_CREDENTIALS_FILE)
 
     def value(section: str, option: str) -> str:
-        return box.decrypt_or_plain(config.get(section, option, fallback="").strip())
+        try:
+            return box.decrypt_or_plain(config.get(section, option, fallback="").strip())
+        except CryptoKeyError:
+            # Nunca usar o token cifrado como texto puro (host/usuário/senha).
+            error_log.error(
+                f"Não foi possível decifrar dbcredentials.ini [{section}] {option}; "
+                "valor ignorado. Informe as credenciais novamente."
+            )
+            return ""
 
     def port(section: str, default: Optional[int]) -> Optional[int]:
         raw = value(section, "port")

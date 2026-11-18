@@ -18,7 +18,7 @@ from typing import Optional
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from .paths import KEY_FILE, atomic_write_bytes
+from .paths import DB_CREDENTIALS_FILE, KEY_FILE, atomic_write_bytes
 
 _DPAPI_PREFIX = b"DPAPI:"
 
@@ -103,13 +103,41 @@ def decode_key_file(raw: bytes) -> bytes:
     return key
 
 
-def load_key(create: bool = True, path: Path = KEY_FILE) -> bytes:
-    """Lê a chave Fernet. Se não existir e create=True, gera uma nova."""
+def looks_like_fernet_token(value: str) -> bool:
+    """Tokens Fernet são base64 que começam com 'gAAAA' (versão 0x80 + timestamp)."""
+    return value.startswith("gAAAA") and len(value) >= 40
+
+
+def _has_encrypted_credentials(cred_path: Path) -> bool:
+    try:
+        text = cred_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "gAAAA" in text
+
+
+def load_key(create: bool = True, path: Optional[Path] = None,
+             credentials_path: Optional[Path] = None) -> bytes:
+    """Lê a chave Fernet. Se não existir e create=True, gera uma nova, a menos que
+    já existam credenciais cifradas (uma chave nova as tornaria ilegíveis).
+
+    Para a chave padrão (KEY_FILE) a verificação usa DB_CREDENTIALS_FILE; para
+    outros caminhos só é feita se credentials_path for informado."""
+    if path is None:
+        path = KEY_FILE
+        if credentials_path is None:
+            credentials_path = DB_CREDENTIALS_FILE
     try:
         return decode_key_file(path.read_bytes())
     except FileNotFoundError:
         if not create:
             raise CryptoKeyError(f"Arquivo de chave não encontrado: '{path}'.")
+        if credentials_path is not None and _has_encrypted_credentials(credentials_path):
+            raise CryptoKeyError(
+                f"O arquivo de chave '{path}' não foi encontrado, mas '{credentials_path.name}' "
+                "contém credenciais cifradas. Restaure a chave original; uma chave nova não "
+                "consegue decifrá-las."
+            )
     except OSError as exc:
         raise CryptoKeyError(f"Erro ao ler o arquivo de chave '{path}': {exc}") from exc
 
@@ -148,7 +176,14 @@ class SecretBox:
         """Decifra o valor; se ele não estiver cifrado (arquivos antigos, como a
         porta ou o banco do SQL Server), devolve como está."""
         decrypted = self.try_decrypt(value)
-        return value if decrypted is None else decrypted
+        if decrypted is not None:
+            return decrypted
+        if looks_like_fernet_token(value):
+            raise CryptoKeyError(
+                "Um valor cifrado não pôde ser decifrado com a chave atual "
+                "(a chave foi trocada ou perdida)."
+            )
+        return value
 
 
 # ---------------------------------------------------------------------------

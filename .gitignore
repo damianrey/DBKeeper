@@ -19,6 +19,7 @@ build-commands.txt
 content/fernet.key
 content/*.lock
 content/*.tmp
+content/tmp/
 content/history.jsonl
 config/*.tmp
 logs/*.log

@@ -34,9 +34,14 @@ _WEEKDAY_JOBS = {
 }
 
 
+POSTPONE_RETRY_MS = 3 * 60 * 1000  # espera antes de refazer um backup agendado adiado
+POSTPONE_MAX_RETRIES = 10           # ~30 minutos no total
+
+
 class _WorkerSignals(QObject):
     finished = pyqtSignal(object)  # BackupReport
     progress = pyqtSignal(str, int, int, float)  # banco atual, concluídos, total, fração do banco (-1 = sem medida)
+    postponed = pyqtSignal(str)  # backup agendado adiado porque outra operação (ex.: restauração) está em andamento
 
 
 class _BackupTask(QRunnable):
@@ -49,6 +54,9 @@ class _BackupTask(QRunnable):
         try:
             report = run_backup(self.origin, self.signals.progress.emit)
         except BackupAlreadyRunning as exc:
+            if self.origin == "agendado":  # não é falha: tenta de novo em alguns minutos
+                self.signals.postponed.emit(str(exc))
+                return
             report = BackupReport(origin=self.origin, error=str(exc))
         except Exception as exc:  # nunca deixa a exceção derrubar o worker
             exception_log.exception("Erro inesperado no worker de backup")
@@ -72,6 +80,7 @@ class BackupScheduler(QObject):
         self._pool.setMaxThreadCount(1)
         self._current_task: Optional[_BackupTask] = None
         self._paused = False
+        self._postponed = 0  # tentativas já adiadas do backup agendado atual
         self.progress: Optional[Tuple[str, int, int, float]] = None  # banco atual, concluídos, total, fração
         self.last_report: Optional[BackupReport] = None
 
@@ -160,6 +169,7 @@ class BackupScheduler(QObject):
         task = _BackupTask(origin)
         task.signals.finished.connect(self._on_finished)
         task.signals.progress.connect(self._on_progress)
+        task.signals.postponed.connect(self._on_postponed)
         self._current_task = task  # mantém a referência viva até o fim
         self.progress = None
         self.backup_started.emit(origin)
@@ -170,8 +180,28 @@ class BackupScheduler(QObject):
         self.progress = (label, done, total, fraction)
         self.backup_progress.emit()
 
+    def _on_postponed(self, reason: str) -> None:  # thread da interface
+        self._current_task = None
+        self.progress = None
+        self._postponed += 1
+        if self._postponed > POSTPONE_MAX_RETRIES:
+            self._on_finished(BackupReport(origin="agendado", error=reason))  # desiste e avisa
+            return
+        main_log.info(f"Backup agendado adiado ({reason}); nova tentativa em "
+                      f"{POSTPONE_RETRY_MS // 60000} min ({self._postponed}/{POSTPONE_MAX_RETRIES}).")
+        self._schedule_retry()
+        self.schedule_changed.emit()
+
+    def _schedule_retry(self) -> None:
+        QTimer.singleShot(POSTPONE_RETRY_MS, self._retry)
+
+    def _retry(self) -> None:
+        if not self._paused:
+            self.trigger("agendado")
+
     def _on_finished(self, report: BackupReport) -> None:  # executa na thread da interface
         self._current_task = None
+        self._postponed = 0
         self.progress = None
         self.last_report = report
         self.backup_finished.emit(report)

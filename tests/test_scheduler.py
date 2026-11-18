@@ -167,7 +167,7 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(got, [report])
 
     def test_task_converts_lock_conflict_to_failed_report(self):
-        task = sched_mod._BackupTask("agendado")
+        task = sched_mod._BackupTask("manual")  # o agendado e adiado (ver test_scheduler_app_medium)
         reports = []
         task.signals.finished.connect(reports.append)
         with mock.patch.object(sched_mod, "run_backup", side_effect=BackupAlreadyRunning("em uso")):

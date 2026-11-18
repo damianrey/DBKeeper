@@ -22,7 +22,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Callable, List, Optional, Tuple
 
 from .backup import (
-    BackupAlreadyRunning, FractionCallback, MYSQL_FOLDER, SAFETY_SUFFIX, STAMP_FORMAT, _NO_WINDOW, _dump_mysql,
+    BackupAlreadyRunning, FractionCallback, MYSQL_FOLDER, SAFETY_SUFFIX, STAMP_FORMAT_SECONDS, _NO_WINDOW, _dump_mysql,
     _write_mysql_defaults_file, backup_and_verify, backup_file_name, backup_locations, connect_mysql,
     connect_sqlserver, dump_is_complete, execute_all, find_mysqldump, get_mysql_databases_and_version,
     list_backups, mysql_database_sizes, quote_identifier, quote_literal, sqlserver_backup_path, sub_range,
@@ -47,6 +47,9 @@ SYSTEM_DATABASES = {
 }
 _VALID_NAME = re.compile(r"^[\w$-]{1,64}$")
 _OWN_DATABASE = re.compile(rb"^\s*(USE\s|(CREATE|DROP)\s+(DATABASE|SCHEMA)\s)", re.IGNORECASE)
+
+
+_INSERT_START = re.compile(rb"^\s*(INSERT|REPLACE)\s", re.IGNORECASE)
 
 
 class RestoreError(RuntimeError):
@@ -107,7 +110,14 @@ def check_sql_dump(path: Path) -> None:
         if not dump_is_complete(path):
             raise RestoreError("Este arquivo não é um dump completo do mysqldump.")
         with open(path, "rb") as file:
+            in_insert = False  # linhas dentro de um INSERT multilinha são dados, não comandos
             for line in file:
+                if in_insert:
+                    in_insert = not line.rstrip().endswith(b";")
+                    continue
+                if _INSERT_START.match(line):
+                    in_insert = not line.rstrip().endswith(b";")
+                    continue
                 if _OWN_DATABASE.match(line):
                     raise RestoreError("Este arquivo escolhe o próprio banco (USE ou CREATE DATABASE), "
                                        "então não gravaria no destino informado.")
@@ -207,8 +217,10 @@ def _safety_copy_mysql(settings: AppSettings, creds: MySQLCredentials, target: s
         raise RestoreError("mysqldump.exe não encontrado: sem ele não há como copiar o banco atual.")
     folder = settings.backup_root / MYSQL_FOLDER
     folder.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime(STAMP_FORMAT)
+    stamp = datetime.now().strftime(STAMP_FORMAT_SECONDS)
     destination = folder / backup_file_name(target + SAFETY_SUFFIX, stamp, ".sql")
+    if destination.exists():
+        raise RestoreError(f"Já existe uma cópia de segurança '{destination.name}': aguarde um segundo e tente de novo.")
     estimate = mysql_database_sizes(creds).get(target) if on_fraction is not None else None
     result = _dump_mysql(mysqldump, creds, target, destination, version, estimate, on_fraction)
     if not result.success:
@@ -337,9 +349,12 @@ def _restore_sqlserver(request: RestoreRequest, settings: AppSettings, creds: SQ
         moves = _file_moves(cursor, disk, request.target)
         safety_copy = None
         if request.replace:
-            stamp = datetime.now().strftime(STAMP_FORMAT)
+            stamp = datetime.now().strftime(STAMP_FORMAT_SECONDS)
             file_name = backup_file_name(request.target + SAFETY_SUFFIX, stamp, ".bak")
             safety_copy = sqlserver_backup_path(settings, file_name)
+            if Path(safety_copy).exists():
+                raise RestoreError(f"Já existe uma cópia de segurança '{file_name}': "
+                                   "aguarde um segundo e tente de novo.")
             backup_and_verify(cursor, request.target, safety_copy,
                               _stage(on_progress, "Cópia de segurança", 0.1, 0.4))
             main_log.info(f"Cópia de segurança de '{request.target}' gravada em '{safety_copy}'.")

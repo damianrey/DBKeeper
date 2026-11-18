@@ -1619,6 +1619,16 @@ class RestoreDialog(QDialog):
         else:
             self.status.show_message(history.LEVEL_OK, message)
 
+    def done(self, result: int) -> None:
+        if self._task is not None:  # a tarefa pode terminar depois do diálogo: não notificar widgets destruídos
+            for signal, slot in ((self._task.signals.progress, self._on_progress),
+                                 (self._task.signals.finished, self._on_finished)):
+                try:
+                    signal.disconnect(slot)
+                except TypeError:
+                    pass
+        super().done(result)
+
     def reject(self) -> None:
         if self._task is None:  # uma restauração em andamento não pode perder quem mostra o resultado
             super().reject()

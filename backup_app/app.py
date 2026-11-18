@@ -3,7 +3,7 @@
 import hashlib
 import sys
 
-from PyQt5.QtCore import QCoreApplication, QObject, Qt, QTimer
+from PyQt5.QtCore import QCoreApplication, QObject, Qt, QThreadPool, QTimer
 from PyQt5.QtGui import QCursor, QIcon
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from PyQt5.QtWidgets import QAction, QApplication, QMenu, QMessageBox, QSystemTrayIcon
@@ -259,6 +259,7 @@ class BackupApplication(QObject):
         main_log.info("Programa encerrado.")
         self.scheduler.stop()
         self.scheduler.wait_for_done(5000)
+        QThreadPool.globalInstance().waitForDone(5000)  # restauração e teste de conexão usam o pool global
         if self.tray is not None:
             self.tray.hide()
         self._server.close()
