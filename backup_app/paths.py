@@ -50,6 +50,29 @@ def ensure_dirs() -> None:
         directory.mkdir(parents=True, exist_ok=True)
 
 
+def cleanup_stale_secrets(max_age_seconds: int = 3600, folder: "Path | None" = None) -> int:
+    """Apaga arquivos .cnf temporários do MySQL (com senha) deixados por um
+    processo encerrado à força. Só remove os mais antigos que max_age_seconds,
+    para não tocar em um backup em andamento. Devolve quantos foram apagados."""
+    import time
+
+    folder = folder if folder is not None else CONTENT_DIR / "tmp"
+    removed = 0
+    try:
+        candidates = list(folder.glob("bp_mysql_*.cnf"))
+    except OSError:
+        return 0
+    limit = time.time() - max_age_seconds
+    for item in candidates:
+        try:
+            if item.stat().st_mtime < limit:
+                item.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     """Grava um arquivo de texto de forma atômica (evita arquivos corrompidos
     caso o programa seja encerrado no meio da gravação)."""

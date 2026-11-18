@@ -11,7 +11,7 @@ import argparse
 import os
 import sys
 
-from backup_app.paths import BASE_DIR, ensure_dirs
+from backup_app.paths import BASE_DIR, cleanup_stale_secrets, ensure_dirs
 
 
 def main() -> int:
@@ -26,6 +26,7 @@ def main() -> int:
     # Garante que tudo funcione mesmo quando o Windows inicia o programa em System32
     os.chdir(BASE_DIR)
     ensure_dirs()
+    cleanup_stale_secrets()
 
     from backup_app.log_config import setup_logging
 

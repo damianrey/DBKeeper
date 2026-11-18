@@ -314,8 +314,9 @@ def get_secret_box(parent: QWidget) -> "SecretBox | None":
         error_log.error(str(exc))
         QMessageBox.critical(
             parent, "Erro de criptografia",
-            f"{exc}\n\nSe a chave foi perdida, apague 'content\\fernet.key' e "
-            "informe novamente as credenciais dos bancos.",
+            f"{exc}\n\nRestaure o arquivo original 'content\\fernet.key'. Se ele foi "
+            "perdido, apague também 'config\\dbcredentials.ini' e a chave "
+            "'content\\fernet.key', e informe novamente as credenciais dos bancos.",
         )
         return None
 
