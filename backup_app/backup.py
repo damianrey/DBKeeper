@@ -11,16 +11,19 @@ Compatibilidade de versões:
 """
 
 import glob
+import gzip
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import time
+import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path, PureWindowsPath
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple
 
 from .locks import InterProcessLock
 from . import history
@@ -343,12 +346,68 @@ def _run_mysqldump_cmd(
     return subprocess.CompletedProcess(command, returncode, "", stderr)
 
 
+def is_gzip(path) -> bool:
+    return Path(path).name.lower().endswith(".gz")
+
+
+@contextmanager
+def dump_reader(path) -> Iterator[Tuple[BinaryIO, Callable[[], int]]]:
+    """Abre um dump (.sql ou .sql.gz) para leitura.
+
+    Devolve (leitor, posição): a posição é sempre a do arquivo em disco, então serve
+    para medir o progresso comparando com o tamanho do arquivo, comprimido ou não.
+    """
+    with open(path, "rb") as raw:
+        if is_gzip(path):
+            with gzip.GzipFile(fileobj=raw, mode="rb") as reader:
+                yield reader, raw.tell
+        else:
+            yield raw, raw.tell
+
+
+def gzip_dump_is_complete(path: Path) -> bool:
+    """Descomprime o arquivo inteiro (confere o CRC) e procura o marcador final do mysqldump.
+
+    Não depende do nome: serve também para nome.sql.gz.part, que ainda não termina em .gz.
+    """
+    tail = b""
+    try:
+        with gzip.open(path, "rb") as file:
+            for chunk in iter(lambda: file.read(1 << 20), b""):
+                tail = (tail + chunk)[-1024:]
+    except (OSError, EOFError, zlib.error):
+        return False
+    return DUMP_END_MARKER in tail
+
+
 def dump_is_complete(path: Path) -> bool:
-    """Um dump interrompido não tem a linha final, mesmo que o mysqldump não acuse erro."""
+    """Um dump interrompido não tem a linha final, mesmo que o mysqldump não acuse erro.
+
+    Num .gz a descompressão inteira também confere o CRC: um arquivo truncado ou corrompido
+    é recusado.
+    """
+    if is_gzip(path):
+        return gzip_dump_is_complete(path)
     with open(path, "rb") as file:
         file.seek(0, os.SEEK_END)
         file.seek(max(0, file.tell() - 1024))
         return DUMP_END_MARKER in file.read()
+
+
+def _compress_file(source: Path, destination: Path, on_fraction: Optional[FractionCallback] = None) -> None:
+    """Comprime `source` em gzip (nível 6) em blocos, sem carregar o dump na memória."""
+    total = max(source.stat().st_size, 1)
+    done = 0
+    with open(source, "rb") as reader, open(destination, "wb") as raw:
+        # filename="" e mtime=0: o cabeçalho não leva o caminho do .part nem a hora
+        with gzip.GzipFile(filename="", fileobj=raw, mode="wb", compresslevel=6, mtime=0) as writer:
+            for chunk in iter(lambda: reader.read(1 << 20), b""):
+                writer.write(chunk)
+                done += len(chunk)
+                if on_fraction is not None:
+                    on_fraction(min(1.0, done / total))
+        raw.flush()
+        os.fsync(raw.fileno())
 
 
 def _dump_mysql(
@@ -360,13 +419,19 @@ def _dump_mysql(
     estimate: Optional[int] = None,
     on_fraction: Optional[FractionCallback] = None,
 ) -> BackupResult:
-    partial = destination.with_name(destination.name + ".part")
+    # Destino .sql.gz: o mysqldump grava nome.sql.part, que depois vira nome.sql.gz.part e,
+    # verificado, nome.sql.gz. Destino .sql: grava nome.sql.part e renomeia, como sempre.
+    compressed = is_gzip(destination)
+    partial = destination.with_name((destination.name[:-3] if compressed else destination.name) + ".part")
+    partial_gz = destination.with_name(destination.name + ".part") if compressed else None
+    # Com compressão, o dump ocupa 0 a 80% da barra, a compressão até 95% e a verificação o resto
+    dump_fraction = sub_range(on_fraction, 0.0, 0.8) if compressed else on_fraction
     defaults_file: Optional[Path] = None
     on_size = None
-    if estimate and on_fraction is not None:
+    if estimate and dump_fraction is not None:
         # O .sql não tem o mesmo tamanho do banco: é uma estimativa, e só chega a 100% ao terminar
         def on_size(size: int) -> None:
-            on_fraction(min(0.99, size / estimate))
+            dump_fraction(min(0.99, size / estimate))
 
     try:
         defaults_file = _write_mysql_defaults_file(creds)
@@ -415,7 +480,17 @@ def _dump_mysql(
             raise RuntimeError("o arquivo gerado está incompleto")
 
         # Só substitui o backup anterior quando o novo foi gerado com sucesso
-        os.replace(partial, destination)
+        if compressed:
+            _compress_file(partial, partial_gz, sub_range(on_fraction, 0.8, 0.15))
+            if not gzip_dump_is_complete(partial_gz):  # descomprime tudo: confere o CRC e o marcador final
+                raise RuntimeError("o arquivo comprimido está incompleto")
+            os.replace(partial_gz, destination)
+            try:
+                partial.unlink()
+            except OSError as unlink_error:
+                error_log.error(f"Não foi possível apagar o dump temporário '{partial}': {unlink_error}")
+        else:
+            os.replace(partial, destination)
         if on_fraction is not None:
             on_fraction(1.0)
         if stderr:
@@ -441,10 +516,13 @@ def _dump_mysql(
             except OSError:
                 pass
 
-    try:
-        partial.unlink()
-    except OSError:
-        pass
+    for leftover in (partial, partial_gz):
+        if leftover is None:
+            continue
+        try:
+            leftover.unlink()
+        except OSError:
+            pass
     return BackupResult("MySQL", database, False, message)
 
 
@@ -473,9 +551,12 @@ def backup_file_name(database: str, stamp: str, extension: str) -> str:
 
 def list_backups(folder: Path, extension: str) -> Dict[str, List[Tuple[datetime, Path]]]:
     """Backups no padrão do programa, por banco, do mais antigo ao mais recente."""
-    pattern = re.compile("(.+)_" + _STAMP_PATTERN + re.escape(extension) + "$", re.IGNORECASE)
+    # Só os dumps do MySQL podem vir comprimidos (.sql.gz); .sql.part e .bak.part nunca entram
+    gz = r"(?:\.gz)?" if extension == ".sql" else ""
+    pattern = re.compile("(.+)_" + _STAMP_PATTERN + re.escape(extension) + gz + "$", re.IGNORECASE)
     backups: Dict[str, List[Tuple[datetime, Path]]] = {}
-    for path in folder.glob(f"*{extension}"):
+    globs = [f"*{extension}"] + ([f"*{extension}.gz"] if extension == ".sql" else [])
+    for path in (found for glob_pattern in globs for found in folder.glob(glob_pattern)):
         match = pattern.match(path.name)
         if not match:
             continue
@@ -573,7 +654,8 @@ def backup_mysql(settings: AppSettings, creds: MySQLCredentials, stamp: str,
             on_progress(label, index, len(targets), 0.0 if sizes.get(database) else UNKNOWN)
             on_fraction = throttled(lambda fraction, label=label, index=index:
                                     on_progress(label, index, len(targets), fraction))
-        destination = folder / backup_file_name(database, stamp, ".sql")
+        extension = ".sql.gz" if settings.compress_backups else ".sql"
+        destination = folder / backup_file_name(database, stamp, extension)
         result = _dump_mysql(mysqldump, creds, database, destination, server_version,
                              sizes.get(database), on_fraction)
         results.append(result)
@@ -767,8 +849,17 @@ def sqlserver_backup_path(settings: AppSettings, file_name: str) -> str:
     return str(folder / file_name)
 
 
+_compression_fallback_logged = False
+
+
+def _compression_unsupported(exc: Exception) -> bool:
+    """Erro 1844: a edição (Express, 2008 não Enterprise...) não aceita BACKUP ... WITH COMPRESSION."""
+    text = str(exc)
+    return "1844" in text or ("compression" in text.lower() and "not supported" in text.lower())
+
+
 def backup_and_verify(cursor, database: str, destination: str,
-                      on_fraction: Optional[FractionCallback] = None) -> None:
+                      on_fraction: Optional[FractionCallback] = None, compress: bool = False) -> None:
     # Sintaxe T-SQL compatível de SQL Server 2008 até 2019+:
     # WITH INIT, FORMAT sobrescreve o arquivo (caso dois backups caiam no mesmo
     # minuto) em vez de acrescentar um novo backup ao mesmo .bak.
@@ -786,8 +877,27 @@ def backup_and_verify(cursor, database: str, destination: str,
     try:
         # WITH CHECKSUM (SQL Server 2005+) detecta páginas corrompidas já na hora do backup
         # STATS = 5: o servidor avisa a cada 5%; a gravação conta 90% e a verificação os 10% restantes
-        execute_all(cursor, f"BACKUP DATABASE {quote_identifier(database)} TO DISK = {disk} "
-                            "WITH INIT, FORMAT, CHECKSUM, STATS = 5", sub_range(on_fraction, 0.0, 0.9))
+        def run_backup(with_compression: bool) -> None:
+            options = "INIT, FORMAT, CHECKSUM" + (", COMPRESSION" if with_compression else "") + ", STATS = 5"
+            execute_all(cursor, f"BACKUP DATABASE {quote_identifier(database)} TO DISK = {disk} WITH {options}",
+                        sub_range(on_fraction, 0.0, 0.9))
+
+        if compress:
+            try:
+                run_backup(True)
+            except Exception as exc:
+                if not _compression_unsupported(exc):
+                    raise
+                global _compression_fallback_logged
+                if not _compression_fallback_logged:
+                    _compression_fallback_logged = True
+                    main_log.info("SQL Server: o servidor não aceita BACKUP WITH COMPRESSION "
+                                  f"(edição sem suporte); gravando sem compressão. Detalhe: {exc}")
+                if Path(written).is_file():  # a tentativa pode ter deixado o arquivo vazio
+                    Path(written).unlink()
+                run_backup(False)
+        else:
+            run_backup(False)
         execute_all(cursor, f"RESTORE VERIFYONLY FROM DISK = {disk} WITH CHECKSUM, STATS = 5",
                     sub_range(on_fraction, 0.9, 0.1))
         if use_part:
@@ -829,7 +939,7 @@ def _backup_one_sqlserver(cursor, settings: AppSettings, database: str, stamp: s
                           ver_info: str, on_fraction: Optional[FractionCallback] = None) -> BackupResult:
     destination = sqlserver_backup_path(settings, backup_file_name(database, stamp, ".bak"))
     try:
-        backup_and_verify(cursor, database, destination, on_fraction)
+        backup_and_verify(cursor, database, destination, on_fraction, settings.compress_backups)
     except Exception as exc:
         # backup_and_verify já removeu o arquivo incompleto; um backup anterior do mesmo nome fica intacto
         return BackupResult("SQL Server", database, False,

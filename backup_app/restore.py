@@ -24,7 +24,7 @@ from typing import Callable, List, Optional, Tuple
 from .backup import (
     BackupAlreadyRunning, FractionCallback, MYSQL_FOLDER, SAFETY_SUFFIX, STAMP_FORMAT_SECONDS, _NO_WINDOW, _dump_mysql,
     _write_mysql_defaults_file, backup_and_verify, backup_file_name, backup_locations, connect_mysql,
-    connect_sqlserver, dump_is_complete, execute_all, find_mysqldump, get_mysql_databases_and_version,
+    connect_sqlserver, dump_is_complete, dump_reader, execute_all, find_mysqldump, get_mysql_databases_and_version,
     list_backups, mysql_database_sizes, quote_identifier, quote_literal, sqlserver_backup_path, sub_range,
     throttled,
 )
@@ -109,7 +109,7 @@ def check_sql_dump(path: Path) -> None:
     try:
         if not dump_is_complete(path):
             raise RestoreError("Este arquivo não é um dump completo do mysqldump.")
-        with open(path, "rb") as file:
+        with dump_reader(path) as (file, _position):
             in_insert = False  # linhas dentro de um INSERT multilinha são dados, não comandos
             for line in file:
                 if in_insert:
@@ -160,7 +160,7 @@ def _import_dump(client: str, creds: MySQLCredentials, target: str, path: str,
     defaults_file = _write_mysql_defaults_file(creds)
     timed_out = threading.Event()
     try:
-        with open(path, "rb") as dump, tempfile.TemporaryFile() as errors:
+        with dump_reader(path) as (dump, position), tempfile.TemporaryFile() as errors:
             # IMPORTANTE: --defaults-extra-file DEVE ser o primeiro argumento
             process = subprocess.Popen(
                 [client, f"--defaults-extra-file={defaults_file}", "--default-character-set=utf8",
@@ -180,13 +180,12 @@ def _import_dump(client: str, creds: MySQLCredentials, target: str, path: str,
             watchdog.daemon = True
             watchdog.start()
             try:
-                sent = 0
                 try:
                     for chunk in iter(lambda: dump.read(_IMPORT_CHUNK), b""):
                         process.stdin.write(chunk)
-                        sent += len(chunk)
                         if on_fraction is not None:
-                            on_fraction(sent / total)
+                            # posição no arquivo em disco: num .gz acompanha o tamanho comprimido
+                            on_fraction(min(1.0, position() / total))
                     process.stdin.close()
                 except OSError:
                     pass  # o cliente terminou antes (erro no SQL): o motivo está no stderr
@@ -218,7 +217,8 @@ def _safety_copy_mysql(settings: AppSettings, creds: MySQLCredentials, target: s
     folder = settings.backup_root / MYSQL_FOLDER
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime(STAMP_FORMAT_SECONDS)
-    destination = folder / backup_file_name(target + SAFETY_SUFFIX, stamp, ".sql")
+    extension = ".sql.gz" if settings.compress_backups else ".sql"
+    destination = folder / backup_file_name(target + SAFETY_SUFFIX, stamp, extension)
     if destination.exists():
         raise RestoreError(f"Já existe uma cópia de segurança '{destination.name}': aguarde um segundo e tente de novo.")
     estimate = mysql_database_sizes(creds).get(target) if on_fraction is not None else None

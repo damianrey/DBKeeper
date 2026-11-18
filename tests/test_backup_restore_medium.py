@@ -74,7 +74,7 @@ class StampTests(unittest.TestCase):
 
     def test_mysql_safety_copy_refuses_existing_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            settings = SimpleNamespace(mysqldump_path="", backup_root=Path(tmp))
+            settings = SimpleNamespace(mysqldump_path="", backup_root=Path(tmp), compress_backups=False)
             now = datetime(2026, 1, 1, 12, 0, 5)
             existing = Path(tmp) / restore.MYSQL_FOLDER
             existing.mkdir()

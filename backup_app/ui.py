@@ -1162,6 +1162,12 @@ class MainWindow(QMainWindow):
         engines.addStretch()
         layout.addLayout(engines)
 
+        self.checkbox_compress = QCheckBox("Comprimir os backups")
+        self.checkbox_compress.setToolTip(
+            "MySQL: grava .sql.gz (bem menor). SQL Server: usa BACKUP ... WITH COMPRESSION quando a\n"
+            "edição do servidor aceita; senão grava sem compressão. Backups antigos continuam valendo.")
+        layout.addWidget(self.checkbox_compress)
+
         layout.addStretch(1)
 
         self.save_button_schedule = make_button("Salvar configurações", "save",
@@ -1232,6 +1238,7 @@ class MainWindow(QMainWindow):
         self.retention_spin.setValue(settings.retention_days)
         self.checkbox_mysql.setChecked(settings.use_mysql)
         self.checkbox_sql_server.setChecked(settings.use_sql_server)
+        self.checkbox_compress.setChecked(settings.compress_backups)
 
     def _confirm_retention(self, settings, days: int) -> bool:
         """Reduzir o prazo apaga backups que já existem: avisa quantos antes de salvar."""
@@ -1256,6 +1263,7 @@ class MainWindow(QMainWindow):
         settings.retention_days = self.retention_spin.value()
         settings.use_mysql = self.checkbox_mysql.isChecked()
         settings.use_sql_server = self.checkbox_sql_server.isChecked()
+        settings.compress_backups = self.checkbox_compress.isChecked()
         try:
             save_settings(settings)
         except SAVE_ERRORS as exc:
@@ -1545,7 +1553,7 @@ class RestoreDialog(QDialog):
 
     def _browse(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Selecione o backup", str(load_settings().backup_root),
-                                              "Backups (*.sql *.bak)")
+                                              "Backups (*.sql *.sql.gz *.bak)")
         if not path:
             return
         chosen = Path(path)
@@ -1791,6 +1799,9 @@ class SetupWizard(QDialog):
         self.backup_dir = MainWindow._add_path_field(folder, "folder", f"Padrão: {BASE_DIR}", self._browse_folder)
         self.backup_dir.setText(self._settings.backup_dir)
         layout.addWidget(folder_box)
+        self.compress_check = QCheckBox("Comprimir os backups (ocupam bem menos espaço)")
+        self.compress_check.setChecked(True)
+        layout.addWidget(self.compress_check)
         layout.addStretch(1)
         return page
 
@@ -1935,6 +1946,7 @@ class SetupWizard(QDialog):
         settings.use_sql_server = self.sql_check.isChecked()
         settings.mysqldump_path = self.mysqldump_path.text().strip()
         settings.backup_dir = self.backup_dir.text().strip()
+        settings.compress_backups = self.compress_check.isChecked()
         settings.setup_done = True
         if not settings.rules:
             settings.rules = [self._new_rule()]

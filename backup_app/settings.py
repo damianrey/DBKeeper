@@ -189,6 +189,7 @@ class AppSettings:
     backup_dir: str = ""            # vazio = pasta do programa
     mysqldump_path: str = ""        # vazio = detecção automática
     sqlserver_backup_dir: str = ""  # vazio = <backup_dir>\sql (pasta vista pelo SQL Server)
+    compress_backups: bool = False  # MySQL em .sql.gz; SQL Server com WITH COMPRESSION quando aceito
     notify_start: bool = False      # falhas são sempre avisadas
     notify_success: bool = False
     setup_done: bool = False        # assistente concluído ou dispensado
@@ -278,6 +279,7 @@ def load_settings() -> AppSettings:
 
     settings.use_mysql = _get_bool(config, "Backup", "use_mysql")
     settings.use_sql_server = _get_bool(config, "Backup", "use_sql_server")
+    settings.compress_backups = _get_bool(config, "Backup", "compress")
     settings.backup_dir = config.get("Paths", "backup_dir", fallback="")
     settings.mysqldump_path = config.get("Paths", "mysqldump_path", fallback="")
     settings.sqlserver_backup_dir = config.get("Paths", "sqlserver_backup_dir", fallback="")
@@ -305,6 +307,7 @@ def save_settings(settings: AppSettings) -> None:
     config["Backup"] = {
         "use_mysql": str(settings.use_mysql),
         "use_sql_server": str(settings.use_sql_server),
+        "compress": str(settings.compress_backups),
     }
     config["Paths"] = {
         "backup_dir": settings.backup_dir,
