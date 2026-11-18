@@ -23,9 +23,12 @@ def _load() -> Dict:
             data = json.load(file)
     except FileNotFoundError:
         return {"users": []}
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:  # ValueError cobre JSONDecodeError e UnicodeDecodeError
         error_log.error(f"Arquivo de usuários '{USERS_FILE}' ilegível: {exc}")
         raise
+    if not isinstance(data, dict):
+        error_log.error(f"Arquivo de usuários '{USERS_FILE}' com formato inválido.")
+        raise ValueError("formato inválido")
     if not isinstance(data.get("users"), list):
         data["users"] = []
     return data
@@ -42,7 +45,7 @@ def list_usernames() -> List[str]:
 def has_users() -> bool:
     try:
         return bool(_load()["users"])
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         # Na dúvida, não libera o "primeiro cadastro" sem login
         return True
 

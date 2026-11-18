@@ -165,7 +165,8 @@ def upcoming_runs(rules: Iterable[ScheduleRule], count: int = 5,
     now = (now or datetime.now()).replace(second=0, microsecond=0)
     slots = all_slots(rules)
     runs: List[datetime] = []
-    for offset in range(8):  # uma semana à frente cobre qualquer agenda semanal
+    # Agenda semanal: no pior caso (um único slot) cada semana rende 1 execução
+    for offset in range(max(8, 7 * count + 1)):
         date = now + timedelta(days=offset)
         for slot_day, time in slots:
             if slot_day != day_of(date):
@@ -231,8 +232,9 @@ def _load_rule(config, section: str) -> Optional[ScheduleRule]:
     else:
         rule.mode = MODE_TIMES
         raw_times = [t for t in config.get(section, "times", fallback="").split(",") if t.strip()]
-        rule.times = sorted({t for t in map(parse_time, raw_times) if t})
-        if len(rule.times) < len(set(raw_times)):
+        parsed = [parse_time(t) for t in raw_times]
+        rule.times = sorted({t for t in parsed if t})
+        if any(t is None for t in parsed):
             error_log.error(f"Horário inválido ignorado em settings.ini [{section}].")
     problem = rule.validate()
     if problem:
