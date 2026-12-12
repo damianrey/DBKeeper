@@ -169,3 +169,10 @@ O `DBKeeper.spec` leva só os arquivos do Qt que o programa usa e deixa de fora 
 
 - Interface icons: [Phosphor Icons](https://phosphoricons.com/) (MIT) via [QtAwesome](https://github.com/spyder-ide/qtawesome)
 - [App icon by Muhammad Ali (Flaticon)](https://www.flaticon.com/authors/muhammad-ali/gradient?author_id=570&type=standard)
+
+---
+
+## License / Licença
+
+Released under the [MIT License](LICENSE).  
+Distribuído sob a [Licença MIT](LICENSE).
